@@ -179,6 +179,10 @@ bool server_http_context::init_listener(const common_params & params) {
 #endif
 
     srv->set_default_headers({{"Server", "llama.cpp"}});
+    // the 5s vendor default closes pooled client sockets while keep-alive
+    // clients (undici/fetch) still consider them usable, causing transient
+    // "other side closed" errors; keep connections alive much longer
+    srv->set_keep_alive_timeout(300);
     // srv->set_logger(log_server_request); // TODO @ngxson : this is too spamy, no very useful; improve it in the future
     srv->set_exception_handler([](const httplib::Request &, httplib::Response & res, const std::exception_ptr & ep) {
         // this is fail-safe; exceptions should already handled by `ex_wrapper`
