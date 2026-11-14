@@ -94,6 +94,48 @@ std::string rewrite_pool_body(const std::string & body, const std::string & mode
     return obj.dump();
 }
 
+// one line of a response: a streamed line is "data: <json>", a blob line is
+// the JSON itself. no reset: a line without a usage block leaves the values
+// as-is, so the same scan accumulates across streamed chunks
+void parse_usage_line(const std::string & line_in, int64_t & prompt_tokens, int64_t & completion_tokens, std::string & stop_reason) {
+    std::string line = line_in;
+    if (!line.empty()) {
+        if (line.rfind("data:", 0) == 0) {
+            line = line.substr(5);
+            if (!line.empty() && line[0] == ' ') {
+                line.erase(0, 1);
+            }
+        }
+    }
+    if (line != "[DONE]") {
+        json obj;
+        try {
+            obj = json::parse(line);
+        } catch (const std::exception &) {
+            obj = json();
+        }
+        if (obj.is_object()) {
+            // the standard OpenAI usage block
+            if (obj.contains("usage") && obj["usage"].is_object()) {
+                prompt_tokens     = json_int(obj["usage"], "prompt_tokens", prompt_tokens);
+                completion_tokens = json_int(obj["usage"], "completion_tokens", completion_tokens);
+            }
+            // llama.cpp streams a timings block in place of usage
+            if (obj.contains("timings") && obj["timings"].is_object()) {
+                prompt_tokens     = json_int(obj["timings"], "prompt_n", prompt_tokens);
+                completion_tokens = json_int(obj["timings"], "predicted_n", completion_tokens);
+            }
+            if (obj.contains("choices") && obj["choices"].is_array() && !obj["choices"].empty()
+                    && obj["choices"][0].is_object()) {
+                const json & c0 = obj["choices"][0];
+                if (c0.contains("finish_reason") && c0["finish_reason"].is_string() && !c0["finish_reason"].empty()) {
+                    stop_reason = c0["finish_reason"].get<std::string>();
+                }
+            }
+        }
+    }
+}
+
 // the prompt/completion counts and finish reason of the response. a stream
 // carries them on the last content chunk, a blob has them as fields
 void parse_usage(const std::string & response, int64_t & prompt_tokens, int64_t & completion_tokens, std::string & stop_reason) {
@@ -103,49 +145,12 @@ void parse_usage(const std::string & response, int64_t & prompt_tokens, int64_t 
     while (true) {
         const size_t nl = response.find('\n', start);
         const bool last = nl == std::string::npos;
-        std::string line = last ? response.substr(start) : response.substr(start, nl - start);
-        if (!last) {
-            start = nl + 1;
-        }
-        if (!line.empty()) {
-            // a streamed line is "data: <json>"; strip the prefix before parsing
-            if (line.rfind("data:", 0) == 0) {
-                line = line.substr(5);
-                if (!line.empty() && line[0] == ' ') {
-                    line.erase(0, 1);
-                }
-            }
-            if (line != "[DONE]") {
-                json obj;
-                try {
-                    obj = json::parse(line);
-                } catch (const std::exception &) {
-                    obj = json();
-                }
-                if (obj.is_object()) {
-                    // the standard OpenAI usage block
-                    if (obj.contains("usage") && obj["usage"].is_object()) {
-                        prompt_tokens     = json_int(obj["usage"], "prompt_tokens", prompt_tokens);
-                        completion_tokens = json_int(obj["usage"], "completion_tokens", completion_tokens);
-                    }
-                    // llama.cpp streams a timings block in place of usage
-                    if (obj.contains("timings") && obj["timings"].is_object()) {
-                        prompt_tokens     = json_int(obj["timings"], "prompt_n", prompt_tokens);
-                        completion_tokens = json_int(obj["timings"], "predicted_n", completion_tokens);
-                    }
-                    if (obj.contains("choices") && obj["choices"].is_array() && !obj["choices"].empty()
-                            && obj["choices"][0].is_object()) {
-                        const json & c0 = obj["choices"][0];
-                        if (c0.contains("finish_reason") && c0["finish_reason"].is_string() && !c0["finish_reason"].empty()) {
-                            stop_reason = c0["finish_reason"].get<std::string>();
-                        }
-                    }
-                }
-            }
-        }
+        const std::string line = last ? response.substr(start) : response.substr(start, nl - start);
+        parse_usage_line(line, prompt_tokens, completion_tokens, stop_reason);
         if (last) {
             break;
         }
+        start = nl + 1;
     }
 }
 
@@ -336,40 +341,15 @@ std::string pool_dispatch::pull_body(const std::string & job_id) const {
     return res->body;
 }
 
-// push the response lines to the coordinator (catalog 6b); the relay is line
-// oriented, the bytes are the child's verbatim
-bool pool_dispatch::push_response(const std::string & job_id, const std::string & response) const {
-    httplib::Client cli(cfg_.server);
-    cli.set_connection_timeout(CONNECT_TIMEOUT_S);
-    cli.set_read_timeout(EVENT_TIMEOUT_S);
-    cli.set_write_timeout(WRITE_TIMEOUT_S);
-    std::string body = response;
-    if (!body.empty() && body.back() != '\n') {
-        body += '\n';
-    }
-    const httplib::Headers headers = {
-        {"Authorization", "Bearer " + cfg_.token},
-        {"X-Pool-Proto", std::to_string(PROTO_VERSION)},
-        // e2e fix: the coordinator requires the router identity on the response push
-        {"X-Pool-Router-Id", cfg_.router_id},
-        {"Content-Type", "application/x-ndjson"},
-    };
-    auto res = cli.Put("/pool/jobs/" + job_id + "/response", headers, body, "application/x-ndjson");
-    if (!res) {
-        LOG_WRN("pool: response push failed: job_id=%s (no response)\n", job_id.c_str());
-        return false;
-    }
-    if (res->status != 200) {
-        LOG_WRN("pool: response push failed: job_id=%s status=%d\n", job_id.c_str(), res->status);
-        return false;
-    }
-    return true;
-}
-
-// forward the rewritten body to the local child and read the full response.
-// the pool request is served on /v1/chat/completions (the pool class is a text
-// class); the slot accounting of the router is the existing req_count
-bool pool_dispatch::serve_child(pool_job_state & job, const std::string & body, int & status, std::string & response) {
+// forward the rewritten body to the local child and stream the response to
+// the coordinator as it arrives (catalog 6b, KI-4): the origin client sees
+// the tokens in real time and the coordinator extends the D-G2 deadline on
+// every relayed line, so a generation survives whatever its length. the relay
+// is line oriented; the bytes are the child's verbatim. the pool request is
+// served on /v1/chat/completions (the pool class is a text class); the slot
+// accounting of the router is the existing req_count
+bool pool_dispatch::serve_streaming(pool_job_state & job, const std::string & body, int & status,
+                                    int64_t & prompt_tokens, int64_t & completion_tokens, std::string & stop_reason) {
     auto meta = models_.get_meta(job.model_id);
     if (!meta.has_value() || !meta->is_running()) {
         status = 503;
@@ -377,21 +357,73 @@ bool pool_dispatch::serve_child(pool_job_state & job, const std::string & body, 
     }
     std::function<bool()> stop_fn = [this]() { return false; };
     server_http_req req{ {}, {}, "/v1/chat/completions", "", body, {}, stop_fn };
-    auto res = models_.proxy_request(req, "POST", job.model_id, false);
-    status = res->status;
-    std::string buf;
-    while (true) {
+    auto child = models_.proxy_request(req, "POST", job.model_id, false);
+    status = child->status;
+    if (status < 200 || status >= 300) {
+        // an immediate child failure: drain and drop the (small) error body
         std::string chunk;
-        const bool has_next = res->next(chunk);
-        if (!chunk.empty()) {
-            buf += chunk;
+        while (child->next(chunk)) {
         }
-        if (!has_next) {
-            break;
-        }
+        return false;
     }
-    response = std::move(buf);
-    return status >= 200 && status < 300;
+    httplib::Client cli(cfg_.server);
+    cli.set_connection_timeout(CONNECT_TIMEOUT_S);
+    cli.set_read_timeout(EVENT_TIMEOUT_S);
+    cli.set_write_timeout(WRITE_TIMEOUT_S);
+    const httplib::Headers headers = {
+        {"Authorization", "Bearer " + cfg_.token},
+        {"X-Pool-Proto", std::to_string(PROTO_VERSION)},
+        // e2e fix: the coordinator requires the router identity on the response push
+        {"X-Pool-Router-Id", cfg_.router_id},
+        {"Content-Type", "application/x-ndjson"},
+    };
+    bool push_ok = true;
+    // usage accounting across chunk boundaries: a line may span two chunks
+    std::string carry;
+    auto feed_usage = [&](const std::string & chunk) {
+        carry += chunk;
+        size_t start = 0;
+        while (true) {
+            const size_t nl = carry.find('\n', start);
+            if (nl == std::string::npos) {
+                break;
+            }
+            parse_usage_line(carry.substr(start, nl - start), prompt_tokens, completion_tokens, stop_reason);
+            start = nl + 1;
+        }
+        if (start > 0) {
+            carry.erase(0, start);
+        }
+    };
+    auto provider = [&child, &push_ok, &feed_usage](size_t /*offset*/, httplib::DataSink & sink) -> bool {
+        while (true) {
+            std::string chunk;
+            const bool has_next = child->next(chunk);
+            if (!chunk.empty()) {
+                feed_usage(chunk);
+                if (!sink.write(chunk.data(), chunk.size())) {
+                    push_ok = false;
+                    break;
+                }
+            }
+            if (!has_next) {
+                break;
+            }
+        }
+        sink.done();
+        return push_ok;
+    };
+    auto res = cli.Put("/pool/jobs/" + job.job_id + "/response", headers, provider, "application/x-ndjson");
+    if (res && res->status == 200) {
+        parse_usage_line(carry, prompt_tokens, completion_tokens, stop_reason);
+        return true;
+    }
+    if (!res) {
+        LOG_WRN("pool: response push failed: job_id=%s (no response)\n", job.job_id.c_str());
+    } else {
+        LOG_WRN("pool: response push failed: job_id=%s status=%d\n", job.job_id.c_str(), res->status);
+    }
+    return false;
 }
 
 void pool_dispatch::post_error(pool_job_state & job, const std::string & stage, const std::string & code, const std::string & message) {
@@ -409,11 +441,8 @@ void pool_dispatch::post_error(pool_job_state & job, const std::string & stage, 
     });
 }
 
-void pool_dispatch::post_completion(pool_job_state & job, const std::string & response) {
-    int64_t prompt_tokens = 0;
-    int64_t completion_tokens = 0;
-    std::string stop_reason;
-    parse_usage(response, prompt_tokens, completion_tokens, stop_reason);
+void pool_dispatch::post_completion(pool_job_state & job, int64_t prompt_tokens, int64_t completion_tokens,
+                                    const std::string & stop_reason) {
     // the serving counters of GET /pool/status: one job served, plus its
     // completion tokens (anti-memory: counts only)
     served_total_.fetch_add(1, std::memory_order_relaxed);
@@ -473,21 +502,22 @@ void pool_dispatch::serve_job(std::string job_id, std::string tag, std::string m
     }
 
     int status = 0;
-    std::string response;
-    if (!serve_child(job, reformatted, status, response)) {
-        // an immediate child failure before any token: the coordinator re-offers (D-G1)
-        const std::string code = (status == 413 || status == 400) ? "overflow" : "crash";
-        post_error(job, "pre_token", code, status == 200 ? "child stream ended early" : "child request failed");
+    int64_t prompt_tokens = 0;
+    int64_t completion_tokens = 0;
+    std::string stop_reason;
+    if (!serve_streaming(job, reformatted, status, prompt_tokens, completion_tokens, stop_reason)) {
+        if (status >= 200 && status < 300) {
+            // the child started but the relay closed: the client gave up (D-G4)
+            post_error(job, "mid_stream", "client_disconnected", "response relay closed");
+        } else {
+            // an immediate child failure before any token: the coordinator re-offers (D-G1)
+            const std::string code = (status == 413 || status == 400) ? "overflow" : "crash";
+            post_error(job, "pre_token", code, "child request failed");
+        }
         return;
     }
 
-    if (!push_response(job_id, response)) {
-        // the push closed: the client gave up (D-G4)
-        post_error(job, "mid_stream", "client_disconnected", "response relay closed");
-        return;
-    }
-
-    post_completion(job, response);
+    post_completion(job, prompt_tokens, completion_tokens, stop_reason);
     LOG_INF("pool: job_id=%s completed model=%s\n", job_id.c_str(), model_id.c_str());
 }
 

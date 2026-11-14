@@ -79,6 +79,9 @@ class _Job:
         # by EVERY attached reader; the fake models it with one None each)
         self.reader_count = 0
         self.pushed_lines: list[str] = []
+        # KI-4: monotonic time of each pushed chunk arrival (a streamed push
+        # spans the generation; a buffered push arrives in one burst at the end)
+        self.push_times: list[float] = []
         self.origin_router = ""
 
 
@@ -339,9 +342,35 @@ class FakeCoordinator:
         h.end_headers()
         h.wfile.write(body)
 
+    @staticmethod
+    def _read_chunked(rfile, times: list[float]) -> bytes:
+        # one arrival record per chunk: the KI-4 regression asserts the
+        # arrivals span the generation, not a single burst at its end
+        out = bytearray()
+        while True:
+            times.append(time.monotonic())
+            size_line = rfile.readline().strip()
+            size = int(size_line.split(b";")[0], 16)
+            if size == 0:
+                # trailers up to the blank line
+                while True:
+                    line = rfile.readline()
+                    if line in (b"\r\n", b"\n", b""):
+                        break
+                break
+            out += rfile.read(size)
+            rfile.readline()
+        return bytes(out)
+
     def _put_response(self, h: "Handler", job_id: str) -> None:
-        length = int(h.headers.get("Content-Length", 0))
-        data = h.rfile.read(length).decode("utf-8", "replace")
+        te = (h.headers.get("Transfer-Encoding") or "").lower()
+        times: list[float] = []
+        if "chunked" in te:
+            data_bytes = self._read_chunked(h.rfile, times)
+        else:
+            length = int(h.headers.get("Content-Length", 0))
+            data_bytes = h.rfile.read(length)
+        data = data_bytes.decode("utf-8", "replace")
         lines = [l for l in data.split("\n") if l.strip()]
         with self.lock:
             job = self.jobs.get(job_id)
@@ -349,6 +378,7 @@ class FakeCoordinator:
                 h._send_json({"error": "unknown job"}, 404)
                 return
             job.pushed_lines = lines
+            job.push_times = times
             death = self.mid_stream_death.pop(job_id, None)
         if death is not None:
             # the serving member died mid-push: the coordinator's running cap
@@ -1698,5 +1728,80 @@ def test_batch_failed_job_ok_flag(tmp_path, coordinator):
         assert failed["response"] == "", failed
         # the ok flag on disk matches the poll
         assert json.loads((batch_dir / (job_ids[1] + ".meta.json")).read_text())["ok"] is False
+    finally:
+        server.stop()
+
+
+def test_serving_push_streams_in_real_time(tmp_path, coordinator):
+    """KI-4: the serving router pushes the response to the coordinator as the
+    child generates, not after it finishes. a buffered push (pre-KI-4) arrives
+    as 1-3 chunks in one burst at the end of the generation; a streamed push
+    is many chunks spread across the generation. the discriminator: chunk
+    count and the arrival span (the coordinator-side KI-1 deadline extension
+    then works, which is what the 9-minute auto-compact timeouts died on)"""
+    preset = str(tmp_path / "preset.ini")
+    _write_preset(preset, LOCAL_MODEL_ID, POOL_TEXT_MD)
+    server = _start_router(tmp_path, coordinator.url(), preset)
+    try:
+        _load_model(server, LOCAL_MODEL_ID)
+        _wait_for_entry(server, POOL_TEXT_MD)
+        coordinator.wait_for("handshake", lambda e: True)
+        coordinator.wait_for_sse()
+
+        # the only member's (single) slot is busy: the request cannot be
+        # served locally and must take the pool path (intake -> offer -> serve)
+        t_long, _ = _occupy_slot(server, LOCAL_MODEL_ID)
+        try:
+            raw: dict = {}
+
+            def _client() -> None:
+                r = requests.post(
+                    server.make_url("/v1/chat/completions"),
+                    json={
+                        "model": POOL_TEXT_MD,
+                        "stream": True,
+                        "max_tokens": 4000,  # clamped to the member's free context
+                        "messages": [{"role": "user",
+                                      "content": "Write a very long story about a lighthouse keeper and his cat"}],
+                    },
+                    stream=True,
+                    timeout=180,
+                )
+                raw["status"] = r.status_code
+                raw["bytes"] = b""
+                if r.status_code == 200:
+                    for chunk in r.iter_content(chunk_size=None):
+                        raw["bytes"] += chunk
+
+            t_client = threading.Thread(target=_client, daemon=True)
+            t_client.start()
+
+            intake = _wait_intake(coordinator)
+            job_id = intake["job_id"]
+            t_long.join(timeout=180)  # free the member before the offer
+            coordinator.send_work_offer(job_id, tag=POOL_TEXT_MD,
+                                        est_ctx=intake["metadata"].get("est_ctx_needed", 256),
+                                        est_prompt=intake["metadata"].get("est_prompt_tokens", 32),
+                                        conv_key=intake["metadata"].get("conv_key"))
+            t_client.join(timeout=180)
+        finally:
+            t_long.join(timeout=180)
+        assert raw["status"] == 200, raw.get("bytes", b"")[:200]
+        data = raw["bytes"].decode("utf-8", "replace")
+        assert "data: [DONE]" in data, data[-200:]
+
+        with coordinator.lock:
+            times = list(coordinator.jobs[job_id].push_times)
+
+        assert len(times) >= 10, (
+            f"push arrived in {len(times)} chunk(s) - the serving side buffered the whole "
+            f"response before pushing (KI-4 regression: expected many chunks, one per "
+            f"streamed child chunk)"
+        )
+        span = times[-1] - times[0]
+        assert span > 0.25, (
+            f"push chunks arrived in one burst ({span:.3f}s) - a streamed push spans "
+            f"the generation (KI-4 regression)"
+        )
     finally:
         server.stop()

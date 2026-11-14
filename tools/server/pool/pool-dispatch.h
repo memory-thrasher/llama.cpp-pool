@@ -86,10 +86,10 @@ private:
                      uint64_t & n_ctx, std::string & reason) const;
     void post_event(const std::string & type, const json & payload) const;
     std::string pull_body(const std::string & job_id) const;
-    bool serve_child(pool_job_state & job, const std::string & body, int & status, std::string & response);
-    bool push_response(const std::string & job_id, const std::string & response) const;
+    bool serve_streaming(pool_job_state & job, const std::string & body, int & status,
+                         int64_t & prompt_tokens, int64_t & completion_tokens, std::string & stop_reason);
     void post_error(pool_job_state & job, const std::string & stage, const std::string & code, const std::string & message);
-    void post_completion(pool_job_state & job, const std::string & response);
+    void post_completion(pool_job_state & job, int64_t prompt_tokens, int64_t completion_tokens, const std::string & stop_reason);
 
     pool_config cfg_;
     server_models & models_;
