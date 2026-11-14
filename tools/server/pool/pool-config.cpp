@@ -115,11 +115,6 @@ std::string pool_config_init(const common_params & params, pool_config & out) {
         return "invalid --pool-server value: the URL must start with http:// or https://";
     }
 
-    out.name = params.pool_name.empty() ? default_name() : params.pool_name;
-    if (out.name.size() > 64) {
-        out.name.resize(64);
-    }
-
     out.token = common_get_env("LLAMA_POOL_TOKEN");
     if (out.token.empty()) {
         return "--pool-server is set but the LLAMA_POOL_TOKEN env var is not set";
@@ -133,6 +128,18 @@ std::string pool_config_init(const common_params & params, pool_config & out) {
     out.router_id = load_or_create_router_id(out.id_path);
     if (out.router_id.empty()) {
         return "failed to read or create the router id at " + out.id_path;
+    }
+
+    // the default name carries the router id prefix: several routers on one
+    // machine share the hostname, and the coordinator keys active routers on
+    // (owner, name)
+    if (params.pool_name.empty()) {
+        out.name = default_name() + "-" + out.router_id.substr(0, 8);
+    } else {
+        out.name = params.pool_name;
+    }
+    if (out.name.size() > 64) {
+        out.name.resize(64);
     }
     return "";
 }
