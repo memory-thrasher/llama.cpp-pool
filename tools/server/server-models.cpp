@@ -2041,6 +2041,8 @@ server_http_res_ptr server_models::proxy_request(const server_http_req & req, co
         }
         mapping[name].req_count++;
     }
+    // slot occupancy changed; refresh the pool's live busy count (no-op when the pool is off)
+    pool::pool_on_capacity_change();
     if (debug_fake_timing) {
         // sleep after req_count++, so the model counts as busy while we wait here
         std::this_thread::sleep_for(std::chrono::seconds(2));
@@ -2068,13 +2070,21 @@ server_http_res_ptr server_models::proxy_request(const server_http_req & req, co
             );
 
     proxy->cleanup = [this, name]() {
-        std::unique_lock<std::mutex> lk(mutex);
-        auto it = mapping.find(name);
-        if (it != mapping.end() && it->second.req_count > 0) {
-            it->second.req_count--;
-            if (it->second.req_count == 0) {
-                sched->tick(lk);
+        bool changed = false;
+        {
+            std::unique_lock<std::mutex> lk(mutex);
+            auto it = mapping.find(name);
+            if (it != mapping.end() && it->second.req_count > 0) {
+                it->second.req_count--;
+                changed = true;
+                if (it->second.req_count == 0) {
+                    sched->tick(lk);
+                }
             }
+        }
+        if (changed) {
+            // slot occupancy changed; refresh the pool's live busy count (no-op when the pool is off)
+            pool::pool_on_capacity_change();
         }
     };
 
