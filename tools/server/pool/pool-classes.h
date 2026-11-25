@@ -19,7 +19,23 @@ struct pool_local_member {
     uint64_t n_ctx = 1;
     uint64_t n_slots = 1;
     uint64_t busy_slots = 0;
+    // the model file size in bytes: the theoretical RAM footprint (params x
+    // quant), the fastest-first default when no measured timings exist
+    // (0 = unknown)
+    uint64_t footprint = 0;
 };
+
+// fastest-first default: the smallest footprint wins; ties, including
+// unknown footprints (0 = ranks as slowest), fall back to the most headroom
+// over the estimated context
+inline bool member_better(const pool_local_member & a, const pool_local_member & b, int64_t est_ctx) {
+    const uint64_t fa = a.footprint == 0 ? UINT64_MAX : a.footprint;
+    const uint64_t fb = b.footprint == 0 ? UINT64_MAX : b.footprint;
+    if (fa != fb) {
+        return fa < fb;
+    }
+    return (int64_t) a.n_ctx - est_ctx > (int64_t) b.n_ctx - est_ctx;
+}
 
 // one class as advertised by the coordinator, per protocol catalog 6
 struct pool_class_entry {

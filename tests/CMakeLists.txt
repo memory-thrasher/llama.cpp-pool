@@ -200,6 +200,11 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     target_include_directories(test-pool-reformat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-pool-reformat PRIVATE llama-server-impl)
 
+    # identity class rungs (derive_pool_tags): pure parse, no model/GGUF
+    llama_build_and_test(test-pool-tags.cpp)
+    target_include_directories(test-pool-tags PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-pool-tags PRIVATE llama-server-impl)
+
     llama_build_and_test(test-json-schema-to-grammar.cpp)
 
     if (NOT GGML_BACKEND_DL)

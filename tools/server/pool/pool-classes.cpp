@@ -168,14 +168,7 @@ std::string pool_classes::pick_local_member(const std::string & tag, int64_t est
         if (m.tag != tag || m.busy_slots >= m.n_slots) {
             continue;
         }
-        if (best == nullptr) {
-            best = &m;
-            continue;
-        }
-        // most headroom over the estimated context first
-        const int64_t headroom  = (int64_t) m.n_ctx - est_ctx;
-        const int64_t best_head = (int64_t) best->n_ctx - est_ctx;
-        if (headroom > best_head) {
+        if (best == nullptr || member_better(m, *best, est_ctx)) {
             best = &m;
         }
     }

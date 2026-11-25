@@ -13,6 +13,7 @@
 
 #include "pool/pool-client.h"
 #include "pool/pool-reformat.h"
+#include "pool/pool-tags.h"
 
 #include "ggml-cpp.h"
 #include "gguf.h"
@@ -1330,9 +1331,11 @@ json server_models::pool_snapshot() {
         if (!meta.is_ready_or_sleep()) {
             continue;
         }
-        // context and embedding dim from the child's model info, fall back to the GGUF metadata
+        // context, embedding dim and footprint from the child's model info,
+        // fall back to the GGUF metadata / nothing
         uint64_t n_ctx  = meta.n_ctx_train;
         uint64_t n_embd = 0;
+        uint64_t size   = 0;
         if (meta.loaded_info.is_object() && meta.loaded_info.contains("meta") && meta.loaded_info["meta"].is_object()) {
             const json & child = meta.loaded_info["meta"];
             const uint64_t v = child.value("n_ctx", (uint64_t) 0);
@@ -1340,6 +1343,7 @@ json server_models::pool_snapshot() {
                 n_ctx = v;
             }
             n_embd = child.value("n_embd", (uint64_t) 0);
+            size   = child.value("size", (uint64_t) 0);
         }
         if (n_ctx  == 0) n_ctx  = 1;
         if (n_embd == 0) n_embd = 1;
@@ -1356,6 +1360,9 @@ json server_models::pool_snapshot() {
             n_slots = 1;
         }
 
+        // the model file size in MB: the RAM footprint (params x quant),
+        // the coordinator's fastest-first default when no measured timings exist
+        json vram_mb = size > 0 ? json(size / (1024 * 1024)) : json(nullptr);
         models.push_back({
             {"model_id",   meta.name},
             {"tags",       meta.tags},
@@ -1364,7 +1371,7 @@ json server_models::pool_snapshot() {
             {"n_slots",    (uint64_t) n_slots},
             {"busy_slots", std::min<uint64_t>((uint64_t) inst.req_count, (uint64_t) n_slots)},
             {"status",     meta.status == SERVER_MODEL_STATUS_SLEEPING ? "sleeping" : "loaded"},
-            {"vram_mb",    nullptr},
+            {"vram_mb",    vram_mb},
         });
     }
     return models;
@@ -1392,11 +1399,13 @@ std::vector<pool::pool_local_member> server_models::pool_local_members() {
 
         // context from the child's model info, fall back to the GGUF metadata
         uint64_t n_ctx = meta.n_ctx_train;
+        uint64_t footprint = 0;
         if (meta.loaded_info.is_object() && meta.loaded_info.contains("meta") && meta.loaded_info["meta"].is_object()) {
             const uint64_t v = meta.loaded_info["meta"].value("n_ctx", (uint64_t) 0);
             if (v > 0) {
                 n_ctx = v;
             }
+            footprint = meta.loaded_info["meta"].value("size", (uint64_t) 0);
         }
         if (n_ctx == 0) n_ctx = 1;
 
@@ -1422,6 +1431,7 @@ std::vector<pool::pool_local_member> server_models::pool_local_members() {
                 n_ctx,
                 (uint64_t) n_slots,
                 std::min<uint64_t>((uint64_t) inst.req_count, (uint64_t) n_slots),
+                footprint,
             });
         }
     }
@@ -1770,6 +1780,41 @@ void server_models::update_status(const std::string & name, const update_status_
                         meta.architecture[key] = std::move(modalities);
                     }
                 }
+            }
+        }
+        // pool identity classes: once the model is up with its capabilities,
+        // generate the rungs its identity defines (the preset's explicit tags
+        // stay additive). done here so the tags stand before the capacity
+        // change below advertises them
+        if (args.status == SERVER_MODEL_STATUS_LOADED && !args.loaded_info.is_null()) {
+            uint64_t n_params = 0;
+            std::string ftype;
+            bool image_input = false;
+            if (args.loaded_info.contains("meta") && args.loaded_info.at("meta").is_object()) {
+                n_params = args.loaded_info.at("meta").value("n_params", (uint64_t) 0);
+                ftype    = args.loaded_info.at("meta").value("ftype", std::string());
+            }
+            if (meta.architecture.contains("input_modalities") && meta.architecture.at("input_modalities").is_array()) {
+                for (const auto & m : meta.architecture.at("input_modalities")) {
+                    if (m.is_string() && m.get<std::string>() == "image") {
+                        image_input = true;
+                        break;
+                    }
+                }
+            }
+            std::string gen_list;
+            size_t added = 0;
+            for (const auto & tag : pool::derive_pool_tags(name, n_params, ftype, image_input)) {
+                if (meta.tags.insert(tag).second) {
+                    if (!gen_list.empty()) {
+                        gen_list += ", ";
+                    }
+                    gen_list += tag;
+                    added++;
+                }
+            }
+            if (added) {
+                SRV_INF("pool tags: %s: generated %zu rungs: %s\n", name.c_str(), added, gen_list.c_str());
             }
         }
         if (!args.progress.is_null()) {

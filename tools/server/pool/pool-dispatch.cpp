@@ -244,7 +244,7 @@ bool pool_dispatch::pick_member(const std::string & tag, int64_t est_ctx, std::s
         if (est_ctx > 0 && (int64_t) m.n_ctx < est_ctx) {
             continue; // a free slot, but not enough context
         }
-        if (best == nullptr || (int64_t) m.n_ctx - est_ctx > (int64_t) best->n_ctx - est_ctx) {
+        if (best == nullptr || pool::member_better(m, *best, est_ctx)) {
             best = &m;
         }
     }
@@ -737,6 +737,26 @@ server_http_res_ptr pool_dispatch::origin_request(const std::string & tag, const
     // 201 is a fresh job, 200 is a D-G5 dedupe (the existing job is returned);
     // anything else is a refusal
     if (!intake_res || (intake_res->status != 201 && intake_res->status != 200)) {
+        if (intake_res && intake_res->status == 409) {
+            // class_empty: the class has no loaded member and the coordinator
+            // refused before staging. Retrying cannot help until a model
+            // loads, so the client-facing error says so (no busy wording).
+            // The message is the coordinator's, class tag only - no request
+            // content.
+            std::string msg = "no loaded member for class " + tag;
+            try {
+                const json rej = json::parse(intake_res->body);
+                if (rej.contains("message") && rej.at("message").is_string()) {
+                    msg = rej.at("message").get<std::string>();
+                }
+            } catch (const std::exception &) {
+                // keep the default wording
+            }
+            res->status = 503;
+            res->data = pool_origin_error(msg);
+            LOG_WRN("pool: intake refused (class_empty): tag=%s\n", tag.c_str());
+            return res;
+        }
         // D-J5 RETRY: the coordinator is unreachable or refused the submit -
         // transient, a retry plausibly helps. 5xx + busy wording so stock pi's
         // retry pattern matches even from the body alone

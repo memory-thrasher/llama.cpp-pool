@@ -59,6 +59,8 @@ add_library(${TARGET}
     pool/pool-batches.h
     pool/pool-reformat.cpp
     pool/pool-reformat.h
+    pool/pool-tags.cpp
+    pool/pool-tags.h
 )
 set_target_properties(${TARGET} PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
 
