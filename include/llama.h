@@ -365,6 +365,7 @@ extern "C" {
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
+        bool no_prefault;     // do not pre-fault mmap'd pages at load (on-demand paging)
     };
 
     struct llama_sampler_seq_config {

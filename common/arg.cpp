@@ -2695,6 +2695,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_LAZY_MODE"));
     add_opt(common_arg(
+        {"--no-prefault"},
+        "do not pre-fault the mmap'd model pages at load (no MAP_POPULATE / MADV_WILLNEED); "
+        "pages fault in on demand during inference. useful for large models on a memory-constrained host",
+        [](common_params & params) {
+            params.no_prefault = true;
+        }
+    ).set_env("LLAMA_ARG_NO_PREFULT"));
+    add_opt(common_arg(
         {"--numa"}, "TYPE",
         "attempt optimizations that help on some NUMA systems\n"
         "- distribute: spread execution evenly over all nodes\n"
