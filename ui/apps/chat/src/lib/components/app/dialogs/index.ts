@@ -97,6 +97,23 @@ export { default as DialogSearch } from './DialogSearch.svelte';
 export { default as DialogConfirmDownload } from './DialogConfirmDownload.svelte';
 
 /**
+ * **DialogConversationArchive** - Confirm filing a conversation away
+ *
+ * Non-destructive confirmation shared by every conversation archive entry
+ * point: filing a chat away takes it out of the sidebar until it is restored.
+ *
+ * @example
+ * ```svelte
+ * <DialogConversationArchive
+ *   bind:open={showArchive}
+ *   onConfirm={handleArchive}
+ *   onCancel={() => (showArchive = false)}
+ * />
+ * ```
+ */
+export { default as DialogConversationArchive } from './DialogConversationArchive.svelte';
+
+/**
  * **DialogConversationDelete** - Confirm deleting a conversation
  *
  * Destructive confirmation shared by every conversation delete entry point
@@ -144,6 +161,16 @@ export { default as DialogConversationDelete } from './DialogConversationDelete.
  * ```
  */
 export { default as DialogConversationRename } from './DialogConversationRename.svelte';
+
+/**
+ * **DialogConversationShare** - Share a conversation to Hugging Face
+ *
+ * Uploads a conversation, or its branch up to a message, to a dataset of the user's Hugging
+ * Face account as an agent trace. The dialog itself (sign-in, dataset picker, upload) is
+ * `HfShareDialog` of @ggml-org/llama-huggingface; this component says what a conversation is:
+ * its scopes and its trace. It opens from `uiStore.conversationShare`, so it is mounted once.
+ */
+export { default as DialogConversationShare } from './DialogConversationShare.svelte';
 
 /**
  * **DialogGroup** - Name a new sidebar group, or rename one

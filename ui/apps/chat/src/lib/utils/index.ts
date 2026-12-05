@@ -39,6 +39,13 @@ export {
 	buildSiblingInfoMap
 } from './branching';
 
+// Conversation traces (sharing to Hugging Face)
+export {
+	buildConversationTrace,
+	buildTracePreview,
+	type ConversationTraceOptions
+} from './conversation-trace';
+
 // Code
 export {
 	highlightCode,
@@ -57,6 +64,9 @@ export {
 	configToParameterRecord,
 	isSettingShownOn
 } from './config-helpers';
+
+// Settings search
+export { revealSetting, searchSettingsSections, SETTING_ROW_ATTRIBUTE } from './settings-search';
 
 // CORS Proxy
 export { buildProxiedIconUrl, buildProxiedUrl, buildProxiedHeaders } from './cors-proxy';
@@ -125,6 +135,7 @@ export {
 } from './formatters';
 
 // IME utilities
+export { hasPointerMoved } from './has-pointer-moved';
 export { isIMEComposing } from './is-ime-composing';
 export { shouldTypeToFocus } from './type-to-focus';
 
@@ -215,6 +226,8 @@ export {
 
 // Data URL utilities
 export { createBase64DataUrl } from './data-url';
+export { sleep } from './sleep';
+export { appendTaskOutput, emptyTaskLog } from './background-tasks';
 
 // Header utilities
 export { parseHeadersToArray, serializeHeaders } from './headers';
@@ -235,18 +248,22 @@ export {
 export {
 	splitPathQuery,
 	toHomeRelativeQuery,
+	toScopeSeparators,
 	buildCaseInsensitiveGlob,
+	buildFuzzyGlobs,
+	fuzzyDistance,
 	buildGlobSearchArgs,
 	rankEntries,
+	isHiddenPath,
 	joinPath,
 	highlightMatch,
 	type PathQuery
 } from './working-directory';
 
-export { resolveTabTarget, resolveTabView, type TabView } from './chat-tabs';
+export { resolveTabTarget, resolveTabView, resolveWindowCloseTab, type TabView } from './chat-tabs';
 
 // Shared `file_glob_search` runner with a short-lived result cache
-export { runGlobSearch, runGlobSearchWithChildren } from './glob-search';
+export { runFolderSearch, runGlobSearch, runGlobSearchWithChildren } from './glob-search';
 
 // Mention-token detection (for the `@`-triggered file/folder mention picker)
 export {
@@ -257,7 +274,13 @@ export {
 
 // Slash-command token detection (for the `/`-triggered command picker)
 export {
+	type CommandToken,
 	findCommandToken,
+	insertCwdCommand,
+	isCommandDismissed,
+	locateCwdCommand,
+	removeCommandToken,
+	replaceWithCwdCommand,
 	takeCommandDismissSnapshot,
 	type CommandDismissSnapshot
 } from './command-token';
@@ -277,6 +300,7 @@ export {
 	getMentionBadgeIconPaths,
 	getMentionBadgeLabel,
 	splitMentionSegments,
+	stripMentionLinks,
 	buildMentionInsertion
 } from './mention-badge';
 
