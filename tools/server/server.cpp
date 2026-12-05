@@ -4,6 +4,7 @@
 #include "server-models.h"
 #include "pool/pool-config.h"
 #include "pool/pool-client.h"
+#include "pool/pool-metrics.h"
 #include "server-cors-proxy.h"
 #include "server-stream.h"
 #include "server-tools.h"
@@ -672,6 +673,8 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
         server_stream_session_manager_stop();
         // stop the pool before unloading models, so no capacity event races the shutdown
         pool::pool_instance().stop();
+        // stop the metrics collector before unloading too, so no sample races the children
+        pool::pool_metrics_instance().stop();
         if (models_routes.has_value()) {
             models_routes->stopping.store(true); // maybe redundant, but just to be safe
             models_routes->models.unload_all();
@@ -704,6 +707,26 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
         if (!wait_for_pool_ready()) {
             clean_up();
             return 1;
+        }
+        // pool metrics collector (design B3): report the member machine's system
+        // metrics to the coordinator. --no-pool-metrics opts out (one "disabled"
+        // signal deletes the coordinator rows). non-fatal: a failure keeps serving
+        if (params.pool_metrics) {
+            std::string met_err;
+            if (!pool::pool_metrics_instance().start(pool_cfg, [&models_routes]() {
+                    std::vector<pool::metrics_proc> procs;
+                    pool::metrics_proc self;
+                    self.label = "router";
+                    self.pid = (int64_t) getpid();
+                    procs.push_back(self);
+                    auto children = models_routes->models.pool_metrics_procs();
+                    procs.insert(procs.end(), children.begin(), children.end());
+                    return procs;
+                }, met_err)) {
+                SRV_INF("pool metrics: not reporting: %s\n", met_err.c_str());
+            }
+        } else {
+            pool::pool_metrics_instance().send_disabled_signal(pool_cfg);
         }
     } else {
         SRV_INF("%s", "pool: not configured (no --pool-server)\n");

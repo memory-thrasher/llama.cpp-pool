@@ -210,6 +210,11 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     target_include_directories(test-pool-tags PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-pool-tags PRIVATE llama-server-impl)
 
+    # fleet metrics (design B3): payload builder (pure) + sampler against a fake /proc
+    llama_build_and_test(test-pool-metrics.cpp)
+    target_include_directories(test-pool-metrics PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-pool-metrics PRIVATE llama-server-impl)
+
     llama_build_and_test(test-json-schema-to-grammar.cpp  LABEL behavior)
 
     if (NOT GGML_BACKEND_DL)

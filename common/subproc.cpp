@@ -8,6 +8,18 @@ bool common_subproc::is_supported() {
 #endif
 }
 
+int64_t common_subproc::pid() const {
+#ifdef LLAMA_SUBPROCESS
+#if defined(_WIN32)
+    return 0; // no portable process id on Windows
+#else
+    return is_created && proc.child > 0 ? (int64_t) proc.child : 0;
+#endif
+#else
+    return 0;
+#endif
+}
+
 #ifdef LLAMA_SUBPROCESS
 
 static std::vector<char *> to_cstr_vec(const std::vector<std::string> & v) {

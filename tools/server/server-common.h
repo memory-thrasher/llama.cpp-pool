@@ -767,6 +767,7 @@ struct server_subproc {
     bool is_alive() { return sproc.alive(); }
     void terminate() { sproc.terminate(); }
     int  join() { return sproc.join(); }
+    int64_t pid() const { return sproc.pid(); } // for per-instance metrics; 0 when unavailable
 
     // true if both output pipes of the child are available (call after create())
     bool has_output();

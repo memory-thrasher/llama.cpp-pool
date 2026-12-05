@@ -11,6 +11,7 @@
 #include "pool/pool-classes.h"
 #include "pool/pool-dispatch.h"
 #include "pool/pool-batches.h"
+#include "pool/pool-metrics.h"
 
 #include <atomic>
 #include <deque>
@@ -353,6 +354,9 @@ public:
     json pool_snapshot();
     // the loaded members carrying pool tags, one entry per (model, tag)
     std::vector<pool::pool_local_member> pool_local_members();
+    // the ready model children for the fleet-metrics procs table: (alias, pid) per child.
+    // the router itself (pid 0 = self) is added by the caller. thread-safe
+    std::vector<pool::metrics_proc> pool_metrics_procs();
     // pool (WS-17): the chat template of a member, read offline from the GGUF.
     // the source is "" when the model has no built-in template (its family
     // still renders, the hash of the empty source is its identity); "" also

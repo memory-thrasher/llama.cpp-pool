@@ -62,6 +62,8 @@ add_library(${TARGET}
     pool/pool-dispatch.h
     pool/pool-batches.cpp
     pool/pool-batches.h
+    pool/pool-metrics.cpp
+    pool/pool-metrics.h
     pool/pool-reformat.cpp
     pool/pool-reformat.h
     pool/pool-tags.cpp

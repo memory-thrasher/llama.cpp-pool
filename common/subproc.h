@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -37,6 +38,10 @@ struct common_subproc {
 
     // true if LLAMA_SUBPROCESS was enabled at build time; when false, create() always fails
     static bool is_supported();
+
+    // the child process id; 0 when subprocess is disabled, unsupported, or on a
+    // platform that does not expose one (used for per-instance metrics attribution)
+    int64_t pid() const;
 
     FILE * stdin_file();
     FILE * stdout_file();

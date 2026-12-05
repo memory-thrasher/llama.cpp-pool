@@ -3773,6 +3773,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_POOL_NAME"));
     add_opt(common_arg(
+        {"--pool-metrics"},
+        {"--no-pool-metrics"},
+        string_format("for router server, whether to report system metrics to the pool coordinator (default: %s)", params.pool_metrics ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.pool_metrics = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_POOL_METRICS"));
+    add_opt(common_arg(
         {"--jinja"},
         {"--no-jinja"},
         string_format("whether to use jinja template engine for chat (default: %s)", params.use_jinja ? "enabled" : "disabled"),
@@ -3996,6 +4004,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             common_log_set_jsonl(value);
         }
     ).set_env("LLAMA_ARG_LOG_JSONL"));
+    add_opt(common_arg(
+        {"--log-request-headers"},
+        {"--no-log-request-headers"},
+        "Log all received request headers (debugging, default: disabled)",
+        [](common_params & params, bool value) {
+            params.log_request_headers = value;
+        }
+    ).set_env("LLAMA_ARG_LOG_REQUEST_HEADERS"));
     add_opt(common_arg(
         {"--log-prompts-dir"}, "PATH",
         "Log prompts to directory (auto-created if not present; only used for debugging, default: disabled)",

@@ -1233,6 +1233,30 @@ json server_models::pool_snapshot() {
     return models;
 }
 
+std::vector<pool::metrics_proc> server_models::pool_metrics_procs() {
+    std::lock_guard<std::mutex> lk(mutex);
+    std::vector<pool::metrics_proc> out;
+    for (const auto & [name, inst] : mapping) {
+        const auto & meta = inst.meta;
+        // same membership rule as pool_snapshot: a loaded or sleeping instance
+        if (!meta.is_ready_or_sleep()) {
+            continue;
+        }
+        if (!inst.subproc) {
+            continue;
+        }
+        const int64_t pid = inst.subproc->pid();
+        if (pid <= 0) {
+            continue; // subprocess disabled or a platform without a process id
+        }
+        pool::metrics_proc p;
+        p.label = "model " + meta.name;
+        p.pid = pid;
+        out.push_back(std::move(p));
+    }
+    return out;
+}
+
 std::vector<pool::pool_local_member> server_models::pool_local_members() {
     std::lock_guard<std::mutex> lk(mutex);
     std::vector<pool::pool_local_member> out;

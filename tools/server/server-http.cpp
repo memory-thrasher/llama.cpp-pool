@@ -27,6 +27,7 @@ public:
     std::vector<std::thread> threads; // one thread per listener
     std::unique_ptr<httplib::ThreadPool> pool; // single pool shared among all listeners
     int n_threads_http = 0;
+    bool log_request_headers = false;
 };
 
 class server_http_task_queue : public httplib::TaskQueue {
@@ -200,6 +201,7 @@ bool server_http_context::init(const common_params & params) {
 
     path_prefix = params.api_prefix;
     port = params.port;
+    pimpl->log_request_headers = params.log_request_headers;
 
     if (gcp.enabled) {
         SRV_TRC("Google Cloud Platform compat: health route = %s, predict route = %s, port = %d\n", gcp.path_health.c_str(), gcp.path_predict.c_str(), gcp.port);
@@ -756,6 +758,24 @@ static std::map<std::string, std::string> get_headers(const httplib::Request & r
     return headers;
 }
 
+// debugging: log all received request headers (auth values masked), see --log-request-headers
+static void log_request_headers(const char * method, const std::string & path, const std::map<std::string, std::string> & headers) {
+    std::string s;
+    for (const auto & [key, value] : headers) {
+        if (!s.empty()) {
+            s += "; ";
+        }
+        std::string lk = key;
+        std::transform(lk.begin(), lk.end(), lk.begin(), ::tolower);
+        if (lk == "authorization" || lk == "api-key" || lk == "x-api-key") {
+            s += key + "=***";
+        } else {
+            s += key + "=" + value;
+        }
+    }
+    SRV_INF("request headers: %s %s: %s\n", method, path.c_str(), s.c_str());
+}
+
 static std::string build_query_string(const httplib::Request & req) {
     std::string qs;
     for (const auto & [key, value] : req.params) {
@@ -812,10 +832,14 @@ static void process_handler_response(server_http_req_ptr && request, server_http
 
 void server_http_context::get(const std::string & path, const server_http_context::handler_t & handler) const {
     handlers.emplace(path, handler);
-    auto callback = [handler](const httplib::Request & req, httplib::Response & res) {
+    auto callback = [handler, this](const httplib::Request & req, httplib::Response & res) {
+        auto headers = get_headers(req);
+        if (pimpl->log_request_headers) {
+            log_request_headers("GET", req.path, headers);
+        }
         server_http_req_ptr request = std::make_unique<server_http_req>(server_http_req{
             get_params(req),
-            get_headers(req),
+            std::move(headers),
             req.path,
             build_query_string(req),
             req.body,
@@ -833,7 +857,11 @@ void server_http_context::get(const std::string & path, const server_http_contex
 
 void server_http_context::post(const std::string & path, const server_http_context::handler_t & handler) const {
     handlers.emplace(path, handler);
-    auto callback = [handler](const httplib::Request & req, httplib::Response & res) {
+    auto callback = [handler, this](const httplib::Request & req, httplib::Response & res) {
+        auto headers = get_headers(req);
+        if (pimpl->log_request_headers) {
+            log_request_headers("POST", req.path, headers);
+        }
         std::string body = req.body;
         std::map<std::string, uploaded_file> files;
 
@@ -866,7 +894,7 @@ void server_http_context::post(const std::string & path, const server_http_conte
 
         server_http_req_ptr request = std::make_unique<server_http_req>(server_http_req{
             get_params(req),
-            get_headers(req),
+            std::move(headers),
             req.path,
             build_query_string(req),
             body,
