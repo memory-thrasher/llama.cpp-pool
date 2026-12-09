@@ -554,21 +554,36 @@ void sample_gpu_amd(const std::string & sysfs_root, std::vector<metrics_gpu> & o
             if (used > 0) g.mem_used_mb = used / (1024 * 1024);
             if (tot > 0)  g.mem_total_mb = tot / (1024 * 1024);
         }
-        // temp under device/hwmon/hwmon*
-        for (int h = 0; h < 4; h++) {
-            const int64_t mv = read_hwmon_temp_c(dev + "/hwmon/hwmon" + std::to_string(h) + "/temp1_input");
+        // sensors live under device/hwmon/hwmonN (system-wide numbering, so a
+        // fixed wide scan); the amdgpu chip carries edge temp + sclk + PPT
+        for (int h = 0; h < 16; h++) {
+            const std::string hw = dev + "/hwmon/hwmon" + std::to_string(h);
+            std::string name = read_first_line(hw + "/name");
+            while (!name.empty() && std::isspace((unsigned char) name.back())) name.pop_back();
+            if (name != "amdgpu") {
+                continue;
+            }
+            const int64_t mv = read_hwmon_temp_c(hw + "/temp1_input");
             if (mv > 0) {
                 g.temp_c = mv / 1000.0;
-                break;
             }
-        }
-        // clock: freq1_input is in 100 Hz units
-        {
-            const std::string s = read_first_line(dev + "/freq1_input");
-            long long x = 0;
-            if (std::istringstream(s) >> x) {
-                g.clock_mhz = (double) x / 100.0;
+            {
+                // freq1_input (sclk) is in Hz
+                const std::string s = read_first_line(hw + "/freq1_input");
+                long long x = 0;
+                if (std::istringstream(s) >> x && x > 0) {
+                    g.clock_mhz = (double) x / 1000000.0;
+                }
             }
+            {
+                // power1_average (PPT) is in micro-watts
+                const std::string s = read_first_line(hw + "/power1_average");
+                long long x = 0;
+                if (std::istringstream(s) >> x && x > 0) {
+                    g.power_w = (double) x / 1000000.0;
+                }
+            }
+            break;
         }
         out.push_back(std::move(g));
     }
@@ -672,6 +687,36 @@ metrics_snapshot sample_metrics(
     sample_io(proc_root, prev_names, snap.io, st);
     sample_gpu_nvidia(nvidia_smi, snap.gpus);
     sample_gpu_amd(sysfs_root, snap.gpus);
+
+    // nvidia-smi indices and drm card numbers are separate namespaces; on a
+    // mixed-vendor box both can yield "gpu1". the coordinator allowlists
+    // ^gpu[0-9]+$, so renumber collisions to the next free gpuN.
+    for (size_t i = 0; i < snap.gpus.size(); i++) {
+        bool dup = false;
+        for (size_t j = 0; j < i; j++) {
+            if (snap.gpus[j].label == snap.gpus[i].label) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            continue;
+        }
+        for (int n = 0; n < 32; n++) {
+            const std::string cand = "gpu" + std::to_string(n);
+            bool taken = false;
+            for (size_t j = 0; j < snap.gpus.size(); j++) {
+                if (j != i && snap.gpus[j].label == cand) {
+                    taken = true;
+                    break;
+                }
+            }
+            if (!taken) {
+                snap.gpus[i].label = cand;
+                break;
+            }
+        }
+    }
 
     // copy the procs (label, pid) and fill in the measured fields
     snap.procs = procs;

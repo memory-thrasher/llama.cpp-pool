@@ -120,12 +120,81 @@ static void test_sample_fake_proc(testing & t) {
     std::filesystem::remove_all(root, ec);
 }
 
+// GPU label dedup: nvidia-smi indices and drm card numbers are separate
+// namespaces and both can yield "gpu1" on a mixed-vendor box. the coordinator
+// allowlists ^gpu[0-9]+$ , so collisions must be renumbered to the next free
+// gpuN (a suffixed name like "gpu1-2" is rejected and drops the whole payload).
+static void test_gpu_label_dedup(testing & t) {
+    const std::string tmp = std::filesystem::temp_directory_path().string() +
+        "/fakegpu_" + std::to_string((int) std::time(nullptr)) + "_" + std::to_string((int) getpid());
+    const std::string proc_root = make_fake_proc();
+
+    // fake sysfs: one AMD card (drm card1, vendor 0x1002) -> label "gpu1"
+    const std::string sysfs = tmp + "/sys";
+    const std::string dev = sysfs + "/class/drm/card1/device";
+    std::filesystem::create_directories(dev + "/hwmon/hwmon0");
+    auto wf = [&](const std::string & path, const std::string & content) {
+        std::ofstream f(path);
+        f << content;
+    };
+    wf(dev + "/vendor", "0x1002\n");
+    wf(dev + "/gpu_busy_percent", "55\n");
+    wf(dev + "/mem_info_vram_used", "17179869184\n");   // 16 GiB
+    wf(dev + "/mem_info_vram_total", "34359738368\n");  // 32 GiB
+    wf(dev + "/hwmon/hwmon0/name", "amdgpu\n");
+    wf(dev + "/hwmon/hwmon0/temp1_input", "65000\n");
+    wf(dev + "/hwmon/hwmon0/freq1_input", "2400000000\n");
+    wf(dev + "/hwmon/hwmon0/power1_average", "250000000\n");
+
+    // fake nvidia-smi: indices 0 and 1 -> "gpu0" and "gpu1"; the latter collides
+    const std::string smi = tmp + "/fake-nvidia-smi";
+    wf(smi, "#!/bin/sh\necho '0, 50, 30, 10240, 24576, 60, 200, 1800'\necho '1, 60, 40, 12288, 24576, 61, 210, 1900'\n");
+    std::filesystem::permissions(smi, std::filesystem::perms::owner_all);
+
+    pool::metrics_state st;
+    pool::metrics_proc self;
+    self.label = "router";
+    self.pid = 1;
+    std::vector<pool::metrics_proc> procs = {self};
+
+    const pool::metrics_snapshot snap = pool::sample_metrics(proc_root, sysfs, smi, procs, st);
+
+    t.assert_equal("gpu count", 3, (int) snap.gpus.size());
+    if (snap.gpus.size() != 3) {
+        std::error_code ec;
+        std::filesystem::remove_all(proc_root, ec);
+        std::filesystem::remove_all(tmp, ec);
+        return;
+    }
+    // nvidia gpu0/gpu1 keep their labels; the AMD card1 collision becomes gpu2
+    t.assert_equal("first label", "gpu0", snap.gpus[0].label);
+    t.assert_equal("second label", "gpu1", snap.gpus[1].label);
+    t.assert_equal("renumbered label", "gpu2", snap.gpus[2].label);
+    // the renumbered card's data survives the relabel
+    t.assert_equal("gpu2 vram used mb", (int64_t) 16384, snap.gpus[2].mem_used_mb);
+    t.assert_equal("gpu2 vram total mb", (int64_t) 32768, snap.gpus[2].mem_total_mb);
+    t.assert_true("gpu2 temp ~65", snap.gpus[2].temp_c > 64.0 && snap.gpus[2].temp_c < 66.0);
+    // every label matches the coordinator allowlist shape ^gpu[0-9]+$
+    for (const auto & g : snap.gpus) {
+        bool ok = g.label.size() > 3 && g.label.compare(0, 3, "gpu") == 0;
+        for (size_t i = 3; i < g.label.size(); i++) {
+            ok = ok && g.label[i] >= '0' && g.label[i] <= '9';
+        }
+        t.assert_true("label '" + g.label + "' matches ^gpu[0-9]+$", ok);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(proc_root, ec);
+    std::filesystem::remove_all(tmp, ec);
+}
+
 int main() {
     testing t(std::cout);
     t.verbose = true;
 
     t.test("build_metrics_payload: structure + nulls + size", test_build_payload);
     t.test("sample_metrics: fake /proc parsing + filters", test_sample_fake_proc);
+    t.test("sample_metrics: gpu label dedup for mixed vendors", test_gpu_label_dedup);
 
     return t.summary();
 }
