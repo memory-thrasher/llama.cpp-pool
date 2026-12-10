@@ -2300,9 +2300,12 @@ static bool router_resolve_pool_class(const std::string & tag, int64_t est_ctx,
     return true;
 }
 
+// allow_enqueue marks the requests that can become a coordinator job (the chat/
+// completions POST). GET/WS cannot be enqueued, so they keep serving from a local
+// member instead of being handed to dispatch
 static route_kind router_validate_model(std::string & name, server_models & models, bool models_autoload,
                                         pool::pool_classes * pool_classes, int64_t est_ctx,
-                                        std::unique_ptr<server_http_res> & res) {
+                                        std::unique_ptr<server_http_res> & res, bool allow_enqueue) {
     if (name.empty()) {
         res_err(res, format_error_response("model name is missing from the request", ERROR_TYPE_INVALID_REQUEST));
         return route_kind::k_error;
@@ -2315,8 +2318,23 @@ static route_kind router_validate_model(std::string & name, server_models & mode
                 res_err(res, format_error_response("model is not loaded", ERROR_TYPE_INVALID_REQUEST));
                 return route_kind::k_error;
             }
+            // coordinator-first: while the pool link is up, hand the request to
+            // the coordinator so dispatch (spread-first + continuity) owns
+            // routing - even when this router has a free local member. serving
+            // off this router directly is the fallback for an unreachable
+            // coordinator, not the default
+            if (allow_enqueue && pool::pool_instance().link_open()) {
+                return route_kind::k_pool_enqueue;
+            }
             if (member.empty()) {
-                // no local free member: the caller enqueues on the coordinator (D-D1)
+                if (allow_enqueue) {
+                    // coordinator unreachable and no local free member: retryable
+                    res_err(res, format_error_response(string_format(
+                        "no loaded member for class %s (coordinator unreachable, server_busy)", name.c_str()),
+                        ERROR_TYPE_UNAVAILABLE));
+                    return route_kind::k_error;
+                }
+                // GET/WS with no local free member: not enqueueable, neutral busy
                 return route_kind::k_pool_enqueue;
             }
             name = member;
@@ -2453,7 +2471,7 @@ void server_models_routes::init_routes() {
         std::string name = req.get_param("model");
         bool autoload = is_autoload(params, req);
         auto error_res = std::make_unique<server_http_res>();
-        route_kind kind = router_validate_model(name, models, autoload, pool_classes.get(), 0, error_res);
+        route_kind kind = router_validate_model(name, models, autoload, pool_classes.get(), 0, error_res, false);
         if (kind == route_kind::k_error) {
             return error_res;
         }
@@ -2472,7 +2490,7 @@ void server_models_routes::init_routes() {
         std::string name = req.get_param("model");
         bool autoload = is_autoload(params, req);
         auto error_res = std::make_unique<server_http_res>();
-        route_kind kind = router_validate_model(name, models, autoload, pool_classes.get(), 0, error_res);
+        route_kind kind = router_validate_model(name, models, autoload, pool_classes.get(), 0, error_res, false);
         if (kind != route_kind::k_local) {
             // a websocket is not enqueued; k_error carries the message, enqueue is neutral busy
             if (kind == route_kind::k_pool_enqueue) {
@@ -2499,7 +2517,7 @@ void server_models_routes::init_routes() {
         auto error_res = std::make_unique<server_http_res>();
         // the context the request is expected to need, for the member selection
         const int64_t est_ctx = json_value(body, "n_ctx", (int64_t) 0);
-        route_kind kind = router_validate_model(name, models, autoload, pool_classes.get(), est_ctx, error_res);
+        route_kind kind = router_validate_model(name, models, autoload, pool_classes.get(), est_ctx, error_res, true);
         if (kind == route_kind::k_error) {
             return error_res;
         }

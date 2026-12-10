@@ -638,27 +638,78 @@ def _wait_intake(coordinator: FakeCoordinator, timeout: float = 60.0) -> dict:
     raise AssertionError("timed out waiting for the intake on the coordinator")
 
 
-def test_dispatch_local_first_no_intake(tmp_path, coordinator):
-    """A: a request naming the class with a free local member is served locally
-    without any coordinator round trip (D-D1)"""
+def _wait_body(coordinator: FakeCoordinator, job_id: str, timeout: float = 60.0) -> bytes:
+    # the origin side stages the body with a PUT right after the intake; the
+    # serving side pulls it with a GET, so an offer must not land before the PUT
+    # has landed (the fake serves whatever job.body holds at GET time)
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        with coordinator.lock:
+            job = coordinator.jobs.get(job_id)
+            if job is not None and job.body:
+                return job.body
+        time.sleep(0.05)
+    raise AssertionError(f"timed out waiting for the body of job {job_id}")
+
+
+def test_dispatch_coordinator_first_intake(tmp_path, coordinator):
+    """A: a request naming the class intakes on the coordinator even when a free
+    local member exists. coordinator-first dispatch owns routing so this router
+    contributes its slots to the fleet instead of quietly serving pi itself
+    (D-D1). the coordinator offers the job back and the round trip completes."""
     preset = str(tmp_path / "preset.ini")
     _write_preset(preset, LOCAL_MODEL_ID, POOL_TEXT_MD)
     server = _start_router(tmp_path, coordinator.url(), preset)
     try:
         _load_model(server, LOCAL_MODEL_ID)
         _wait_for_entry(server, POOL_TEXT_MD)
+        router_id = coordinator.wait_for("handshake", lambda e: True)["payload"]["router_id"]
+        coordinator.wait_for_sse()
 
-        res = server.make_request("POST", "/v1/chat/completions", data={
-            "model": POOL_TEXT_MD,
-            "max_tokens": 16,
-            "messages": [{"role": "user", "content": "hello"}],
-        })
-        assert res.status_code == 200
-        assert res.body.get("choices")
-        content = "".join(c.get("message", {}).get("content") or "" for c in res.body["choices"])
-        assert len(content) > 0
-        # served locally: nothing reached the coordinator
-        assert coordinator.intake_count() == 0
+        client: dict = {}
+
+        def _client() -> None:
+            r = requests.post(
+                server.make_url("/v1/chat/completions"),
+                json={
+                    "model": POOL_TEXT_MD,
+                    "stream": True,
+                    "max_tokens": 32,
+                    "messages": [{"role": "user", "content": "hello"}],
+                },
+                stream=True,
+                timeout=180,
+            )
+            client["status"] = r.status_code
+            client["lines"] = []
+            if r.status_code == 200:
+                for line_bytes in r.iter_lines():
+                    line = line_bytes.decode("utf-8", "replace")
+                    if line:
+                        client["lines"].append(line)
+
+        t_client = threading.Thread(target=_client, daemon=True)
+        t_client.start()
+
+        # coordinator-first: the request intaked even though the local slot was
+        # free (local-first would have served it directly, with no intake)
+        intake = _wait_intake(coordinator)
+        job_id = intake["job_id"]
+        assert intake["metadata"]["tag"] == POOL_TEXT_MD
+        assert intake["origin"] == router_id
+        assert coordinator.intake_count() == 1
+
+        # wait for the body to stage, then offer the job back to this router (the
+        # local slot is free) so the round trip completes
+        _wait_body(coordinator, job_id)
+        coordinator.send_work_offer(job_id, tag=POOL_TEXT_MD, est_ctx=256, est_prompt=8,
+                                    conv_key=intake["metadata"]["conv_key"])
+
+        t_client.join(timeout=180)
+        assert client["status"] == 200, (
+            f"client status {client.get('status')}, lines {client.get('lines')[:5]}"
+        )
+        assert any(l.startswith("data: ") for l in client["lines"]), client["lines"][:5]
     finally:
         server.stop()
 
