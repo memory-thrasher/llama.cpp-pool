@@ -20,6 +20,13 @@ const int PULL_CONNECT_TIMEOUT_S = 3;
 const int PULL_READ_TIMEOUT_S    = 5;
 const int64_t DEFAULT_TTL_MS     = 2000;
 
+// after a failed pull the last good coordinator view is still served for this
+// long, so a transient blip (coordinator restart, network hiccup) does not drop
+// loaded fleet classes and turn every pool request into a fatal "model is not
+// loaded". the coordinator stays the dispatch authority: a stale view only
+// changes enqueue-vs-error, never which member serves
+const int64_t ADVERT_STALE_GRACE_MS = 60000;
+
 uint64_t json_uint(const json & obj, const char * key, uint64_t fallback) {
     if (obj.is_object() && obj.contains(key) && obj[key].is_number()) {
         return obj[key].get<uint64_t>();
@@ -136,17 +143,31 @@ std::map<std::string, pool_class_ad> pool_classes::get() {
         }
     }
 
+    const auto now = std::chrono::steady_clock::now();
     if (cfg_.enabled() && stale()) {
-        last_pull_ = std::chrono::steady_clock::now(); // one pull attempt per TTL
-        coord_ok_ = pull();
+        last_pull_ = now; // one pull attempt per TTL
+        if (pull()) {
+            coord_ok_ = true;
+            last_coord_ok_ = now;
+        } else {
+            coord_ok_ = false;
+        }
     }
 
     std::map<std::string, pool_class_ad> out;
     for (auto & [tag, ad] : local) {
         out[tag] = ad;
     }
-    // the coordinator count already includes the local members, it wins whole
-    if (coord_ok_) {
+    // the coordinator count already includes the local members, it wins whole.
+    // after a failed pull keep serving the last good view for the grace window:
+    // dropping it would empty the view on a router with no local model and
+    // fatal every pool request, even though the coordinator is reachable again
+    // on the next tick
+    const bool coord_fresh = coord_ok_ ||
+        (last_coord_ok_ != std::chrono::steady_clock::time_point{} &&
+         std::chrono::duration_cast<std::chrono::milliseconds>(
+             now - last_coord_ok_).count() < ADVERT_STALE_GRACE_MS);
+    if (!coord_.empty() && coord_fresh) {
         for (auto & c : coord_) {
             out[c.tag] = {c.member_count, c.advertised_ctx, c.min_ctx, c.max_ctx};
         }

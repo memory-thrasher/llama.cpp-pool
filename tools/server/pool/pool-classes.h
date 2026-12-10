@@ -58,8 +58,10 @@ struct pool_class_ad {
 
 // the merged class advertisement state of the router (D-C1, D-C8): the
 // coordinator's GET /pool/classes, pulled with a TTL (LLAMA_POOL_ADVERT_TTL_MS,
-// default 2000 ms) and merged with the local members. a failed pull, or no
-// coordinator configured, serves the local-only state
+// default 2000 ms) and merged with the local members. after a failed pull the
+// last good coordinator view is served for a grace window
+// (ADVERT_STALE_GRACE_MS) before falling back to local-only; with no
+// coordinator configured the state is local-only from the start
 class pool_classes {
 public:
     // local_members: the loaded models with the pool tags they carry and their
@@ -85,6 +87,7 @@ private:
     std::mutex mutex_;
     std::chrono::steady_clock::time_point last_pull_;
     bool coord_ok_ = false;
+    std::chrono::steady_clock::time_point last_coord_ok_{};
     std::vector<pool_class_entry> coord_;
 };
 
