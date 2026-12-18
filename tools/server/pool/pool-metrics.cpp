@@ -8,12 +8,14 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <fstream>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <sys/statvfs.h>
@@ -30,6 +32,13 @@ namespace {
 const int SAMPLE_INTERVAL_S = 5;
 const int CONNECT_TIMEOUT_S = 5;
 const int POST_TIMEOUT_S = 5;
+// 1 s live-speed sampling: POST each sample to the coordinator and fold it into
+// the persistent (parallelism, tok/s) histogram. short timeouts so a slow or
+// down coordinator never stalls the 1 s cadence (samples are best-effort).
+const int SPEED_SAMPLE_INTERVAL_S = 1;
+const int SPEED_CONNECT_TIMEOUT_S = 1;
+const int SPEED_POST_TIMEOUT_S = 2;
+const int HIST_FLUSH_TICKS = 30; // persist the histogram every 30 s and on shutdown
 const int NVIDIA_TIMEOUT_MS = 2000; // a hung nvidia-smi must not block the sample
 const int PROTO_VERSION = 1;
 const size_t MAX_GPUS = 8;
@@ -595,6 +604,42 @@ void sample_gpu_amd(const std::string & sysfs_root, std::vector<metrics_gpu> & o
 // build_metrics_payload
 //
 
+// one live-speed sample from a model child (GET /pool/gen on its local port).
+struct child_gen_sample {
+    double gen_tps = -1.0;    // -1 = unavailable (child unreachable, sleeping, or malformed)
+    int    n_busy_slots = 0;  // slots processing or generating right now
+};
+
+// poll a model child's live generation speed + busy-slot count. gen_tps = -1.0 on
+// any failure. short timeouts: a hung child must not stall the sampling loop.
+static child_gen_sample fetch_child_gen(int port) {
+    child_gen_sample out;
+    httplib::Client cli("127.0.0.1", port);
+    cli.set_connection_timeout(1);
+    cli.set_read_timeout(1);
+    auto res = cli.Get("/pool/gen");
+    if (!res || res->status != 200) {
+        return out;
+    }
+    const json j = json::parse_no_throw(res->body);
+    if (j.is_discarded() || !j.contains("gen_tps") || !j["gen_tps"].is_number()) {
+        return out;
+    }
+    const double tps = j["gen_tps"].get<double>();
+    if (tps < 0.0) {
+        return out;
+    }
+    out.gen_tps = tps;
+    if (j.contains("n_busy_slots") && j["n_busy_slots"].is_number_integer()) {
+        out.n_busy_slots = j["n_busy_slots"].get<int>();
+    }
+    return out;
+}
+
+static double fetch_child_gen_tps(int port) {
+    return fetch_child_gen(port).gen_tps;
+}
+
 json build_metrics_payload(const std::string & router_id, const metrics_snapshot & snap) {
     // a float of -1.0 means "unavailable" -> null
     auto optnum = [](double v) -> json { return v < 0 ? json(nullptr) : json(v); };
@@ -662,6 +707,10 @@ json build_metrics_payload(const std::string & router_id, const metrics_snapshot
         jp["rss_mb"] = p.rss_mb;
         jp["r_mb_s"] = p.r_mb_s;
         jp["w_mb_s"] = p.w_mb_s;
+        // the live generation speed (tokens/s), only present while the child generates
+        if (p.gen_tps >= 0.0) {
+            jp["gen_tps"] = p.gen_tps;
+        }
         procs.push_back(jp);
     }
     j["procs"] = procs;
@@ -731,6 +780,93 @@ metrics_snapshot sample_metrics(
 // pool_metrics_collector
 //
 
+// Persistent (parallelism, tok/s) histogram. For each (model, busy_slots, rounded
+// gen_tps) it keeps the total seconds spent in that state. No timestamps: the only
+// question it answers is whether total effective speed rises with used-slot count,
+// and the finite value list keeps this at a few hundred lines that can be kept
+// indefinitely. Loaded on startup; flushed every HIST_FLUSH_TICKS and on shutdown,
+// so a restart never loses history.
+class speed_histogram {
+public:
+    // record one second of operation; gen_tps < 0 (unavailable) is not recorded
+    void record(const std::string & model_id, int busy_slots, double gen_tps) {
+        if (gen_tps < 0.0) {
+            return;
+        }
+        std::lock_guard<std::mutex> lk(mtx);
+        if (busy_slots < 0) {
+            busy_slots = 0;
+        }
+        data[model_id][busy_slots][(int) std::llround(gen_tps)]++;
+    }
+
+    // load previously persisted counts, merging into whatever is already in memory
+    void load(const std::string & path) {
+        std::ifstream f(path);
+        if (!f) {
+            return;
+        }
+        std::lock_guard<std::mutex> lk(mtx);
+        std::string line;
+        while (std::getline(f, line)) {
+            if (line.empty() || line[0] == '#') {
+                continue;
+            }
+            std::istringstream ss(line);
+            std::string model_id;
+            int  busy = 0, tok_s = 0;
+            unsigned long long seconds = 0;
+            if (ss >> model_id >> busy >> tok_s >> seconds) {
+                data[model_id][busy][tok_s] += seconds;
+            }
+        }
+    }
+
+    // write the current counts to path via tmp + rename, so a crash mid-write
+    // cannot corrupt the log
+    void flush(const std::string & path) {
+        std::lock_guard<std::mutex> lk(mtx);
+        const std::string tmp = path + ".tmp";
+        {
+            std::ofstream f(tmp, std::ios::trunc);
+            if (!f) {
+                return;
+            }
+            f << "# pool speed histogram for this router; no timestamps on purpose.\n";
+            f << "# columns: model_id  busy_slots  tok_s  seconds\n";
+            for (const auto & kv_model : data) {
+                for (const auto & kv_busy : kv_model.second) {
+                    for (const auto & kv_tok : kv_busy.second) {
+                        f << kv_model.first << ' ' << kv_busy.first << ' '
+                          << kv_tok.first << ' ' << kv_tok.second << '\n';
+                    }
+                }
+            }
+        }
+        std::rename(tmp.c_str(), path.c_str());
+    }
+
+private:
+    std::mutex mtx;
+    // model_id -> busy_slots -> tok_s (rounded) -> total seconds
+    std::map<std::string, std::map<int, std::map<int, unsigned long long>>> data;
+};
+
+// histogram file path: LLAMA_POOL_SPEED_HIST overrides, otherwise it sits beside
+// the router-id file (<models_dir>/.pool/speed-hist-<router_id>.log), which puts it
+// under the router's work dir next to the other router artifacts
+static std::string hist_path_for(const pool_config & cfg) {
+    if (const char * env = std::getenv("LLAMA_POOL_SPEED_HIST"); env && *env) {
+        return env;
+    }
+    std::string p = cfg.id_path;
+    const std::string suffix = "/router-id";
+    if (p.size() >= suffix.size() && p.compare(p.size() - suffix.size(), suffix.size(), suffix) == 0) {
+        p.erase(p.size() - suffix.size());
+    }
+    return p + "/speed-hist-" + cfg.router_id + ".log";
+}
+
 struct pool_metrics_collector::state {
     pool_config cfg;
     std::function<std::vector<metrics_proc>()> procs_provider;
@@ -739,6 +875,12 @@ struct pool_metrics_collector::state {
     std::atomic<bool> stopping{false};
     std::atomic<bool> send_disabled{false};
     int failures = 0;
+    // 1 s live-speed sampler (its own thread): POST each sample to the coordinator
+    // and fold it into the persistent histogram
+    std::thread speed_thread;
+    std::atomic<bool> speed_stopping{false};
+    speed_histogram hist;
+    std::string hist_path;
 };
 
 pool_metrics_collector::pool_metrics_collector() = default;
@@ -766,6 +908,32 @@ static bool post_metrics(const pool_config & cfg, const std::string & body) {
     return res->status >= 200 && res->status < 300;
 }
 
+// POST one 1 s live-speed sample to <server>/pool/metrics/speed; true on a 2xx.
+// Best effort: the caller folds the sample into the local histogram regardless of
+// whether this lands, so a coordinator outage only costs the 24 h raw window.
+static bool post_speed_sample(const pool_config & cfg, const std::string & model_id, const child_gen_sample & s) {
+    json j;
+    j["router_id"] = cfg.router_id;
+    j["model_id"] = model_id;
+    j["gen_tps"] = s.gen_tps;
+    j["n_busy_slots"] = s.n_busy_slots;
+    httplib::Client cli(cfg.server);
+    cli.set_connection_timeout(SPEED_CONNECT_TIMEOUT_S);
+    cli.set_read_timeout(SPEED_POST_TIMEOUT_S);
+    cli.set_write_timeout(SPEED_POST_TIMEOUT_S);
+    const httplib::Headers headers = {
+        {"Authorization", "Bearer " + cfg.token},
+        {"X-Pool-Proto", std::to_string(PROTO_VERSION)},
+        {"X-Pool-Router-Id", cfg.router_id},
+        {"Content-Type", "application/json"},
+    };
+    auto res = cli.Post("/pool/metrics/speed", headers, j.dump(), "application/json");
+    if (!res) {
+        return false;
+    }
+    return res->status >= 200 && res->status < 300;
+}
+
 bool pool_metrics_collector::start(const pool_config & cfg, std::function<std::vector<metrics_proc>()> procs_provider, std::string & err) {
     if (st) {
         err = "pool metrics collector is already running";
@@ -784,7 +952,18 @@ bool pool_metrics_collector::start(const pool_config & cfg, std::function<std::v
         err = std::string("failed to start the pool metrics thread: ") + e.what();
         return false;
     }
-    LOG_INF("%s", "pool metrics: collector started (5 s interval)\n");
+    // 1 s speed sampler: load the persistent histogram, then start the thread.
+    // Best effort - a failure here degrades to system stats only, not fatal.
+    st->hist_path = hist_path_for(cfg);
+    st->hist.load(st->hist_path);
+    try {
+        st->speed_thread = std::thread([this]() { speed_loop(); });
+    } catch (const std::exception & e) {
+        st->speed_stopping = true;
+        if (st->speed_thread.joinable()) st->speed_thread.join();
+        LOG_WRN("pool metrics: speed sampler not started: %s\n", e.what());
+    }
+    LOG_INF("%s", "pool metrics: collector started (5 s system stats, 1 s speed)\n");
     return true;
 }
 
@@ -794,8 +973,12 @@ void pool_metrics_collector::stop() {
         return;
     }
     st->stopping = true;
+    st->speed_stopping = true;
     if (st->thread.joinable()) {
         st->thread.join();
+    }
+    if (st->speed_thread.joinable()) {
+        st->speed_thread.join(); // speed_loop flushes the histogram on its way out
     }
     this->st.reset();
     LOG_INF("%s", "pool metrics: collector stopped\n");
@@ -836,6 +1019,12 @@ void pool_metrics_collector::loop() {
             procs.clear();
         }
         metrics_snapshot snap = sample_metrics("/proc", "/sys", nvidia_smi_path(st->cfg), procs, ms);
+        // the live generation speed of each model child (GET /pool/gen on its local port)
+        for (auto & p : snap.procs) {
+            if (p.port > 0) {
+                p.gen_tps = fetch_child_gen_tps(p.port);
+            }
+        }
         const json payload = build_metrics_payload(st->cfg.router_id, snap);
         const bool ok = post_metrics(st->cfg, payload.dump());
         if (ok) {
@@ -855,6 +1044,45 @@ void pool_metrics_collector::loop() {
             std::this_thread::sleep_for(std::chrono::seconds(1));
         }
     }
+}
+
+// the 1 s live-speed sampler: poll each model child's /pool/gen, POST the sample to
+// the coordinator, and fold it into the persistent histogram. runs on its own thread
+// so a slow coordinator never throttles the 5 s system-stats loop.
+void pool_metrics_collector::speed_loop() {
+    state * st = this->st.get();
+    if (!st) {
+        return;
+    }
+    int tick = 0;
+    while (!st->speed_stopping.load()) {
+        tick++;
+        std::vector<metrics_proc> procs;
+        try {
+            if (st->procs_provider) {
+                procs = st->procs_provider();
+            }
+        } catch (const std::exception &) {
+            procs.clear();
+        }
+        for (const auto & p : procs) {
+            if (p.port > 0 && !p.model_id.empty()) {
+                const child_gen_sample s = fetch_child_gen(p.port);
+                if (s.gen_tps >= 0.0) {
+                    post_speed_sample(st->cfg, p.model_id, s);
+                    st->hist.record(p.model_id, s.n_busy_slots, s.gen_tps);
+                }
+            }
+        }
+        if (tick % HIST_FLUSH_TICKS == 0) {
+            st->hist.flush(st->hist_path);
+        }
+        // sleep the interval, interruptibly
+        for (int i = 0; i < SPEED_SAMPLE_INTERVAL_S && !st->speed_stopping.load(); i++) {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+        }
+    }
+    st->hist.flush(st->hist_path); // final flush on shutdown
 }
 
 bool pool_metrics_collector::send_disabled_signal(const pool_config & cfg) {

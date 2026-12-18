@@ -367,6 +367,13 @@ public:
     // first loaded member carrying the tag); "" when no local member has it
     std::string pool_local_member_template_hash(const std::string & tag);
 
+    // fired when a pool-tagged model's child exits for good (owner unload, crash,
+    // preset reload, shutdown). the pool layer sets this to post an eviction_notice
+    // so the coordinator re-offers in-flight jobs elsewhere instead of failing them.
+    // exit_code is the child's exit status: 0 = clean/intentional stop, non-zero
+    // = crash. invoked on the monitor thread; the setter must not block
+    std::function<void(const std::string & model_name, int exit_code)> on_model_removed;
+
     struct load_options {
         server_role_type role = SERVER_ROLE_INSTANCE;
         // used for spawning a downloading child process
@@ -458,6 +465,14 @@ struct server_models_routes {
             return models.pool_local_members();
         });
         pool_dispatch = std::make_unique<pool::pool_dispatch>(pool_cfg, models, *pool_classes);
+        // a pool member that exits for good posts an eviction_notice so the
+        // coordinator re-offers in-flight jobs elsewhere. cleared again in the
+        // pool_dispatch destructor, before server_models is torn down
+        models.on_model_removed = [this](const std::string & name, int exit_code) {
+            if (pool_dispatch) {
+                pool_dispatch->notify_model_removed(name, exit_code);
+            }
+        };
         pool_batches = std::make_unique<pool::pool_batches>(pool_cfg, *pool_classes);
         init_routes();
     }

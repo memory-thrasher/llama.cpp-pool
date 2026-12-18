@@ -18,11 +18,14 @@ namespace pool {
 // never by argv or /proc comm (privacy, design B2).
 struct metrics_proc {
     std::string label;   // "router" or "model <alias>"
+    std::string model_id; // model identifier (empty for the router itself); joins to router_models.model_id
     int64_t   pid = 0;
+    int       port = 0;      // the model child's local HTTP port; 0 = not pollable (the router itself)
     double    cpu = 0.0;      // %, per-core so it can exceed 100; bounded 0..100*ncpu
     int64_t   rss_mb = 0;
     double    r_mb_s = 0.0;   // read MB/s
     double    w_mb_s = 0.0;   // write MB/s
+    double    gen_tps = -1.0; // live generation speed (tokens/s); -1 = not generating or unavailable
 };
 
 struct metrics_disk {
@@ -131,6 +134,7 @@ private:
     struct state;
     std::unique_ptr<state> st;
     void loop();
+    void speed_loop();
 };
 
 // global instance, owned by the server

@@ -1140,6 +1140,11 @@ private:
     // slots / clients
     std::vector<server_slot> slots;
 
+    // slot id -> {last sample time (us), n_gen at that sample}: the windowed
+    // generation speed tracked by SERVER_TASK_TYPE_GEN_SPEED, owned by the server
+    // thread (the task handler), so no locking is needed
+    std::unordered_map<int, std::pair<int64_t, uint64_t>> gen_speed_window;
+
     int trace = 0;        // env: LLAMA_TRACE
     int slots_debug = 0;  // env: LLAMA_SERVER_SLOTS_DEBUG
     int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
@@ -3016,7 +3021,8 @@ private:
     // returns false to decline the task, it is offered again after the decode is done
     bool process_single_task(server_task && task, bool is_yielding) {
         // while yielding, an encode / decode is running and only reading the server state is safe
-        if (is_yielding && task.type != SERVER_TASK_TYPE_METRICS && task.type != SERVER_TASK_TYPE_SLOT_GET) {
+        if (is_yielding && task.type != SERVER_TASK_TYPE_METRICS && task.type != SERVER_TASK_TYPE_SLOT_GET &&
+            task.type != SERVER_TASK_TYPE_GEN_SPEED) {
             SRV_DBG("decoding, decline task, id_task = %d\n", task.id);
             return false;
         }
@@ -3219,6 +3225,48 @@ private:
                     res->id           = task.id;
                     res->slots_data   = std::move(slots_data);
                     res->n_idle_slots = n_idle_slots;
+
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_GEN_SPEED:
+                {
+                    // the live generation speed: the tokens/s of every slot that is generating
+                    // right now, summed across the slots. the window of a slot is the time since
+                    // its previous sample; the first sample of a generation covers the generation
+                    // so far (from the end of the prompt). read-only, safe while decoding.
+                    const int64_t now_us = ggml_time_us();
+                    double total_tps = 0.0;
+                    int    n_busy_slots = 0;
+                    for (server_slot & slot : slots) {
+                        if (slot.is_processing()) {
+                            n_busy_slots++;
+                        }
+                        if (slot.state != SLOT_STATE_GENERATING) {
+                            gen_speed_window.erase(slot.id);
+                            continue;
+                        }
+                        const uint64_t n_gen = slot.stats.n_gen;
+                        auto it = gen_speed_window.find(slot.id);
+                        if (it != gen_speed_window.end()) {
+                            const int64_t dt_us = now_us - it->second.first;
+                            if (dt_us > 0 && n_gen >= it->second.second) {
+                                total_tps += (double) (n_gen - it->second.second) * 1e6 / (double) dt_us;
+                            }
+                            it->second = std::make_pair(now_us, n_gen);
+                        } else {
+                            // first sample of this generation: seed the window from the prompt end
+                            const int64_t t_prompt_last = slot.stats.t_prompt_last;
+                            if (t_prompt_last > 0 && now_us > t_prompt_last && n_gen > 0) {
+                                total_tps += (double) n_gen * 1e6 / (double) (now_us - t_prompt_last);
+                            }
+                            gen_speed_window[slot.id] = std::make_pair(now_us, n_gen);
+                        }
+                    }
+
+                    auto res = std::make_unique<server_task_result_gen_speed>();
+                    res->id           = task.id;
+                    res->gen_tps      = total_tps;
+                    res->n_busy_slots = n_busy_slots;
 
                     queue_results.send(std::move(res));
                 } break;
@@ -6136,6 +6184,44 @@ void server_routes::init_routes() {
                 return res;
             }
         }
+
+        res->ok(res_task->to_json());
+        return res;
+    };
+
+    // GET /pool/gen: the live generation speed (tokens/s) of this instance's slots,
+    // polled by the router's pool metrics collector (pool-metrics.cpp). a read-only
+    // task, so it is answered even while a decode is running. a sleeping model is
+    // not generating, so it answers a flat zero without touching the queue.
+    this->get_gen_speed = [this](const server_http_req & req) {
+        auto res = create_response(true);
+        if (queue_tasks.is_sleeping()) {
+            res->ok(json{{"gen_tps", 0.0}, {"n_busy_slots", 0}});
+            return res;
+        }
+
+        // request the slots data using task queue
+        {
+            server_task task(SERVER_TASK_TYPE_GEN_SPEED);
+            task.id = res->rd.get_new_id();
+            res->rd.post_task(std::move(task), true); // high-priority task
+        }
+
+        // get the result
+        auto result = res->rd.next(req.should_stop);
+        if (!result) {
+            // connection was closed
+            GGML_ASSERT(req.should_stop());
+            return res;
+        }
+
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+
+        auto * res_task = dynamic_cast<server_task_result_gen_speed*>(result.get());
+        GGML_ASSERT(res_task != nullptr);
 
         res->ok(res_task->to_json());
         return res;

@@ -32,6 +32,7 @@ enum server_task_type {
     SERVER_TASK_TYPE_GET_LORA,
     SERVER_TASK_TYPE_SET_LORA,
     SERVER_TASK_TYPE_TTS,
+    SERVER_TASK_TYPE_GEN_SPEED, // read-only: the live generation speed of the slots, polled by the pool metrics collector
 };
 
 // TODO: change this to more generic "response_format" to replace the "format_response_*" in server-common
@@ -640,6 +641,15 @@ struct server_task_result_slots : server_task_result {
     // while we can also use std::vector<server_slot> this requires copying the slot object which can be quite messy
     // therefore, we use json to temporarily store the slot.to_json() result
     json slots_data = json::array();
+
+    virtual json to_json() override;
+};
+
+// used by GET /pool/gen: the live generation speed (tokens/s), summed over the
+// slots that are generating right now, plus the number of busy slots
+struct server_task_result_gen_speed : server_task_result {
+    double gen_tps = 0.0;
+    int    n_busy_slots = 0;
 
     virtual json to_json() override;
 };

@@ -70,6 +70,13 @@ public:
     // clear the mark and post exclusion_update(excluded=false)
     void unmark_excluded(const std::string & model_name);
 
+    // a pool-tagged model was removed (owner unload, crash, preset reload,
+    // shutdown): post eviction_notice so the coordinator re-offers any in-flight
+    // job elsewhere instead of terminal-failing it. called from the model-removal
+    // hook on the monitor thread; the blocking event post runs on its own thread.
+    // exit_code 0 = clean/intentional stop (reason owner_unload), non-zero = crash
+    void notify_model_removed(const std::string & model_name, int exit_code);
+
 private:
     // serving side, runs on the bus thread
     void on_envelope(const json & env);

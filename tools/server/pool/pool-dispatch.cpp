@@ -28,6 +28,13 @@ const int CONNECT_TIMEOUT_S = 10;
 const int EVENT_TIMEOUT_S = 5;
 const int READ_TIMEOUT_S = 120;   // a held-open GET or a child response
 const int WRITE_TIMEOUT_S = 30;
+// The body PUT uploads the entire request body over the WAN link. Under
+// concurrent load the per-stream upload rate can fall far below the
+// control-plane timeout, which previously produced a split-brain: the router
+// abandoned the upload while the coordinator had already staged the body.
+// Give the upload its own generous budget so the router waits it out.
+const int BODY_WRITE_TIMEOUT_S = 60;
+const int BODY_READ_TIMEOUT_S = 30;
 const uint64_t OFFER_LEASE_MS = 5000;
 
 uint64_t now_ms() {
@@ -165,6 +172,10 @@ pool_dispatch::pool_dispatch(const pool_config & cfg, server_models & models, po
 
 pool_dispatch::~pool_dispatch() {
     pool_instance().bus().unsubscribe(bus_token_);
+    // disable the model-removal hook before server_models is destroyed: the
+    // monitor thread keeps running until then and would otherwise call back
+    // into this freed object during shutdown
+    models_.on_model_removed = nullptr;
 }
 
 void pool_dispatch::on_envelope(const json & env) {
@@ -285,6 +296,22 @@ void pool_dispatch::post_event(const std::string & type, const json & payload) c
         LOG_WRN("pool: dispatch event post failed: type=%s status=%d\n", type.c_str(), res->status);
         return;
     }
+}
+
+void pool_dispatch::notify_model_removed(const std::string & model_name, int exit_code) {
+    // post_event is a synchronous POST and this runs on the monitor thread
+    // (on_child_exit), so the send goes out on its own thread, the same pattern
+    // as the detached work_offer worker. reason: a clean exit is an intentional
+    // stop, a non-zero exit is a crash
+    const std::string reason = (exit_code == 0) ? "owner_unload" : "other";
+    std::thread([this, name = model_name, reason]() {
+        post_event("eviction_notice", {
+            {"router_id", cfg_.router_id},
+            {"model_id", name},
+            {"evicted_jobs", json::array()},
+            {"reason", reason},
+        });
+    }).detach();
 }
 
 bool pool_dispatch::is_excluded(const std::string & model_name) const {
@@ -783,8 +810,14 @@ server_http_res_ptr pool_dispatch::origin_request(const std::string & tag, const
     // when the relay below is held open, and back at its close
     origin_total_.fetch_add(1, std::memory_order_relaxed);
 
-    // 2. put the raw body verbatim (catalog 4)
-    auto body_res = cli.Put("/pool/jobs/" + job_id + "/body", auth_headers, raw_body, "application/octet-stream");
+    // 2. put the raw body verbatim (catalog 4). Dedicated client: this is the
+    // one large-upload call in the path, so it must not inherit the 5 s
+    // control-plane timeout used by the intake POST above.
+    httplib::Client body_cli(cfg_.server);
+    body_cli.set_connection_timeout(CONNECT_TIMEOUT_S);
+    body_cli.set_read_timeout(BODY_READ_TIMEOUT_S);
+    body_cli.set_write_timeout(BODY_WRITE_TIMEOUT_S);
+    auto body_res = body_cli.Put("/pool/jobs/" + job_id + "/body", auth_headers, raw_body, "application/octet-stream");
     if (!body_res) {
         // D-J5 RETRY, as above
         res->status = 502;

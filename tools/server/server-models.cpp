@@ -1251,7 +1251,9 @@ std::vector<pool::metrics_proc> server_models::pool_metrics_procs() {
         }
         pool::metrics_proc p;
         p.label = "model " + meta.name;
+        p.model_id = meta.name;
         p.pid = pid;
+        p.port = meta.port; // the child's local HTTP port: the metrics collector polls /pool/gen on it
         out.push_back(std::move(p));
     }
     return out;
@@ -1533,12 +1535,19 @@ void server_models::on_child_exit(const std::string & name, const std::shared_pt
         sched->on_measure_exit(name, proc, exit_code);
         return;
     }
+    bool pool_member = false;
     {
         std::lock_guard<std::mutex> lk(mutex);
         auto it = mapping.find(name);
         if (it == mapping.end() || it->second.subproc != proc) {
             stopping_models.erase(name);
             return; // entry erased, or a newer instance took the name
+        }
+        for (const auto & tag : it->second.meta.tags) {
+            if (tag.rfind("pool-", 0) == 0) {
+                pool_member = true;
+                break;
+            }
         }
     }
     if (role == SERVER_ROLE_DOWNLOAD) {
@@ -1551,6 +1560,11 @@ void server_models::on_child_exit(const std::string & name, const std::shared_pt
             SERVER_MODEL_STATUS_UNLOADED,
             exit_code
         });
+        // the model is gone: tell the pool layer so the coordinator re-offers any
+        // in-flight job elsewhere (eviction_notice). non-blocking setter
+        if (pool_member && on_model_removed) {
+            on_model_removed(name, exit_code);
+        }
     }
 }
 
