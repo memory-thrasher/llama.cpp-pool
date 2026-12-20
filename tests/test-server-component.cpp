@@ -1086,6 +1086,88 @@ static void test_pcm_f32_to_s16(testing & t) {
     t.assert_true ("empty",          pcm_f32_to_s16(nullptr, 0).empty());
 }
 
+//
+// server_queue priority ordering
+//
+
+static server_task make_q_task(int id, int priority, server_task_type type = SERVER_TASK_TYPE_COMPLETION) {
+    server_task task(type);
+    task.id = id;
+    task.priority = priority;
+    return task;
+}
+
+// start_loop runs on the calling thread; on_update_slots terminates it once every
+// posted task has been drained, so the recorded order is deterministic
+static void drain_queue(server_queue & queue, std::vector<int> & processed) {
+    queue.on_new_task([&processed](server_task && task, bool) -> bool {
+        processed.push_back(task.id);
+        return true;
+    });
+    queue.on_update_slots([&queue]() {
+        queue.terminate();
+    });
+    queue.start_loop(-1);
+}
+
+static void test_server_queue_priority(testing & t) {
+    // urgent (-100) precedes normal (0), which precedes backburner (+100);
+    // equal priority preserves FIFO (1 before 4)
+    {
+        server_queue queue;
+        std::vector<int> processed;
+        queue.post(make_q_task(1, 0));
+        queue.post(make_q_task(2, -100));
+        queue.post(make_q_task(3, 100));
+        queue.post(make_q_task(4, 0));
+        drain_queue(queue, processed);
+        t.assert_true("urgent, normals (FIFO), backburner", processed == std::vector<int>{2, 1, 4, 3});
+    }
+
+    // a control task posted front=true keeps the INT_MIN sentinel, so a -100
+    // inference task sorted-inserted afterwards cannot jump ahead of it
+    {
+        server_queue queue;
+        std::vector<int> processed;
+        std::vector<server_task> cancel_batch;
+        server_task cancel(SERVER_TASK_TYPE_CANCEL);
+        cancel.id = 1;
+        cancel_batch.push_back(std::move(cancel));
+        queue.post(std::move(cancel_batch), true);
+        queue.post(make_q_task(2, -100));
+        drain_queue(queue, processed);
+        t.assert_true("cancel stays front of a -100 task", processed == std::vector<int>{1, 2});
+    }
+
+    // a deferred task promoted by pop_deferred_task is sorted-inserted, not
+    // force-pushed: a +100 backburner does not jump a sorted -100 urgent task
+    {
+        server_queue queue;
+        std::vector<int> processed;
+        queue.post(make_q_task(1, -100));
+        server_task deferred = make_q_task(2, 100);
+        deferred.id_slot = 0;
+        queue.defer(std::move(deferred));
+        queue.pop_deferred_task(0);
+        drain_queue(queue, processed);
+        t.assert_true("promoted deferred task sorted after the urgent task", processed == std::vector<int>{1, 2});
+    }
+
+    // multi-task post: a batch shares one priority, FIFO within the batch
+    {
+        server_queue queue;
+        std::vector<int> processed;
+        std::vector<server_task> batch;
+        batch.push_back(make_q_task(1, 0));
+        batch.push_back(make_q_task(2, 0));
+        batch.push_back(make_q_task(3, 0));
+        queue.post(std::move(batch));
+        queue.post(make_q_task(4, -100));
+        drain_queue(queue, processed);
+        t.assert_true("batch FIFO within priority, urgent first", processed == std::vector<int>{4, 1, 2, 3});
+    }
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -1118,6 +1200,7 @@ int main(int argc, char ** argv) {
     t.test("stop_strings",    test_stop_strings);
     t.test("speech_convert",  test_speech_convert);
     t.test("pcm_f32_to_s16",  test_pcm_f32_to_s16);
+    t.test("server_queue_priority", test_server_queue_priority);
 
     return t.summary();
 }

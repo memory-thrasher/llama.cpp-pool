@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <thread>
 
 #define QUE_INF(fmt, ...) LOG_INF("que  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
@@ -25,6 +26,15 @@ static bool task_resets_idle_timer(server_task_type type) {
     return type != SERVER_TASK_TYPE_METRICS;
 }
 
+void server_queue::insert_sorted(server_task && task) {
+    const int priority = task.priority;
+    // insert before the first task with a strictly higher priority value; equal priority
+    // lands after the last equal -> FIFO within priority
+    auto it = std::find_if(queue_tasks.begin(), queue_tasks.end(),
+            [priority](const server_task & t) { return t.priority > priority; });
+    queue_tasks.insert(it, std::move(task));
+}
+
 int server_queue::post(server_task && task, bool front) {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     GGML_ASSERT(task.id != -1);
@@ -36,9 +46,10 @@ int server_queue::post(server_task && task, bool front) {
     const bool reset_timer = task_resets_idle_timer(task.type);
     QUE_DBG("new task, id = %d, front = %d\n", task_id, front);
     if (front) {
+        task.priority = INT_MIN; // control tasks stay ahead of every inference task
         queue_tasks.push_front(std::move(task));
     } else {
-        queue_tasks.push_back(std::move(task));
+        insert_sorted(std::move(task));
     }
     if (reset_timer) {
         time_last_task = ggml_time_ms();
@@ -61,9 +72,10 @@ int server_queue::post(std::vector<server_task> && tasks, bool front) {
         reset_timer |= task_resets_idle_timer(task.type);
         QUE_DBG("new task, id = %d/%d, front = %d\n", task.id, (int) tasks.size(), front);
         if (front) {
+            task.priority = INT_MIN;
             queue_tasks.push_front(std::move(task));
         } else {
-            queue_tasks.push_back(std::move(task));
+            insert_sorted(std::move(task));
         }
     }
     if (reset_timer) {
@@ -95,7 +107,7 @@ void server_queue::pop_deferred_task(int id_slot) {
         for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end(); ++it) {
             if (it->id_slot == id_slot) {
                 QUE_DBG("pop deferred task (use slot %d), id_task = %d\n", id_slot, it->id);
-                queue_tasks.emplace_front(std::move(*it));
+                insert_sorted(std::move(*it));
                 queue_tasks_deferred.erase(it);
                 found = true;
                 break;
@@ -104,7 +116,7 @@ void server_queue::pop_deferred_task(int id_slot) {
         // if not tasks found using the slot, just pop the first deferred task (default behavior)
         if (!found) {
             QUE_DBG("pop deferred task, id_task = %d\n", queue_tasks_deferred.front().id);
-            queue_tasks.emplace_front(std::move(queue_tasks_deferred.front()));
+            insert_sorted(std::move(queue_tasks_deferred.front()));
             queue_tasks_deferred.pop_front();
         }
     }
@@ -255,10 +267,10 @@ void server_queue::yield_to_queue(std::function<void()> && work) {
             return !worker.busy;
         });
 
-        // put the declined tasks back, keeping their order
+        // put the declined tasks back, sorted by priority (FIFO within equal priority)
         while (!queue_tasks_unhandled.empty()) {
-            queue_tasks.push_front(std::move(queue_tasks_unhandled.back()));
-            queue_tasks_unhandled.pop_back();
+            insert_sorted(std::move(queue_tasks_unhandled.front()));
+            queue_tasks_unhandled.pop_front();
         }
 
         // make sure to avoid idle timeout here
