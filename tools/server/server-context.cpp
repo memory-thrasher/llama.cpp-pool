@@ -5364,6 +5364,14 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             task.apply_chat_session(chat_session);
 
             task.id_slot = json_value(data, "id_slot", -1);
+
+            // session priority: top-level int on the request body, default 0.
+            // clamped to [-1000000, 1000000]; a priority must never fail the request.
+            task.priority = 0;
+            if (data.contains("priority") && data.at("priority").is_number_integer()) {
+                task.priority = std::clamp(json_value(data, "priority", 0), -1000000, 1000000);
+            }
+
             sse_ping_interval = task.params.sse_ping_interval;
 
             // OAI-compat

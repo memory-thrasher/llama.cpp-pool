@@ -144,6 +144,9 @@ public:
 private:
     void cleanup_pending_task(int id_target);
 
+    // sorted insert into queue_tasks by priority (FIFO within equal priority). caller holds mutex_tasks.
+    void insert_sorted(server_task && task);
+
     // process all pending tasks in the queue
     // returns true if the queue is terminated, false if there is no more task to process
     // while yielding, declined tasks are moved to queue_tasks_unhandled

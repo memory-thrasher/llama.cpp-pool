@@ -165,6 +165,7 @@ struct task_result_state {
 
 struct server_task {
     int id = -1; // to be filled by server_queue
+    int priority = 0; // queue order: lower = more urgent; INT_MIN for control tasks
 
     // TODO @ngxson : remove this field and implement a mapping task_id -> idx in the response_reader
     size_t index = 0; // used when there are multiple prompts (batch request)
