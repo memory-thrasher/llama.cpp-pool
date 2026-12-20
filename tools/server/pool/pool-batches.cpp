@@ -261,6 +261,7 @@ int pool_batches::submit(const json & body, json & out) {
             {"est_prompt_tokens", (uint64_t) (raw.size() / 4)},
             {"est_ctx_needed", (uint64_t) json_int(jb, "n_ctx", 0)},
             {"priority", "batch"},
+            {"priority_rank", 0}, // WS-28: batch jobs carry no session priority
             {"conv_key", json(pool_conv_key(raw))},
             {"client_hint", json(nullptr)},
         };

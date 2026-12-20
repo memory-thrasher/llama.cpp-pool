@@ -140,6 +140,76 @@ static void test_selection(testing & t) {
     t.assert_true("tie: headroom decides", pool::member_better(b, a, 512));
 }
 
+// WS-28: the session priority must not perturb the continuity key or the
+// request id. the strip is byte-faithful, so a body carrying a priority hashes
+// identically to the same body without one, whatever position the key is in.
+static void test_priority_strip(testing & t) {
+    const std::string base =
+        R"({"model":"m","messages":[{"role":"user","content":"hi"}],"stream":false})";
+    // the same body with the priority key moved to each position
+    const std::string pri_first =
+        R"({"priority":-100,"model":"m","messages":[{"role":"user","content":"hi"}],"stream":false})";
+    const std::string pri_mid =
+        R"({"model":"m","messages":[{"role":"user","content":"hi"}],"priority":-100,"stream":false})";
+    const std::string pri_last =
+        R"({"model":"m","messages":[{"role":"user","content":"hi"}],"stream":false,"priority":-100})";
+    const std::string pri_spaced =
+        R"({"model":"m","messages":[{"role":"user","content":"hi"}],"priority": -100,"stream":false})";
+
+    // the regression (PA-QW F2): identical hashes whether or not priority is
+    // present, in any position, with or without whitespace after the colon
+    t.assert_equal("conv_key: priority first", pool::pool_conv_key(pri_first), pool::pool_conv_key(base));
+    t.assert_equal("conv_key: priority middle", pool::pool_conv_key(pri_mid), pool::pool_conv_key(base));
+    t.assert_equal("conv_key: priority last", pool::pool_conv_key(pri_last), pool::pool_conv_key(base));
+    t.assert_equal("conv_key: priority spaced", pool::pool_conv_key(pri_spaced), pool::pool_conv_key(base));
+    t.assert_equal("request_id: priority first", pool::pool_request_id(pri_first), pool::pool_request_id(base));
+    t.assert_equal("request_id: priority middle", pool::pool_request_id(pri_mid), pool::pool_request_id(base));
+    t.assert_equal("request_id: priority last", pool::pool_request_id(pri_last), pool::pool_request_id(base));
+    t.assert_equal("request_id: priority spaced", pool::pool_request_id(pri_spaced), pool::pool_request_id(base));
+
+    // priority first with a space after the following comma: the forward-comma
+    // branch must drop that whitespace too (PA-B-ROT-1, guards the F6 fix)
+    const std::string pri_first_comma_spaced =
+        R"({"priority":-100, "model":"m","messages":[{"role":"user","content":"hi"}],"stream":false})";
+    t.assert_equal("conv_key: priority first comma-spaced", pool::pool_conv_key(pri_first_comma_spaced), pool::pool_conv_key(base));
+    t.assert_equal("request_id: priority first comma-spaced", pool::pool_request_id(pri_first_comma_spaced), pool::pool_request_id(base));
+
+    // the strip is targeted, not a blanket: a genuinely different body still
+    // hashes differently
+    const std::string other =
+        R"({"model":"n","messages":[{"role":"user","content":"hi"}],"stream":false})";
+    t.assert_true("different body -> different conv_key", pool::pool_conv_key(pri_first) != pool::pool_conv_key(other));
+
+    // a nested "priority" (inside a message) is message content, not the
+    // session key: it must NOT be stripped
+    const std::string nested =
+        R"({"model":"m","messages":[{"role":"user","content":"hi","priority":-100}]})";
+    const std::string nested_bare =
+        R"({"model":"m","messages":[{"role":"user","content":"hi"}]})";
+    t.assert_true("nested priority not stripped", pool::pool_conv_key(nested) != pool::pool_conv_key(nested_bare));
+
+    // a non-integer priority is out of contract and left alone
+    const std::string frac = R"({"model":"m","priority":3.5,"messages":[]})";
+    const std::string frac_bare = R"({"model":"m","messages":[]})";
+    t.assert_true("non-integer priority not stripped", pool::pool_conv_key(frac) != pool::pool_conv_key(frac_bare));
+
+    // a bare '-' with no digits is not a clean integer either: not stripped
+    // (the PA-B-COR F1 regression: it used to satisfy the empty-value check)
+    t.assert_true("bare minus not stripped",
+        pool::pool_conv_key(R"({"priority":-,"model":"m"})") != pool::pool_conv_key(R"({"model":"m"})"));
+
+    // "priority" as a string value is not a key (not followed by ':'). when it
+    // precedes the real key, only the key is stripped and the value survives
+    const std::string strval_before_key = R"({"note":"priority","priority":-100})";
+    const std::string strval_only = R"({"note":"priority"})";
+    t.assert_equal("string-value priority preserved, key stripped",
+        pool::pool_conv_key(strval_before_key), pool::pool_conv_key(strval_only));
+
+    // sole key: priority is the only member; the fall-through drops the token
+    t.assert_equal("conv_key: sole priority", pool::pool_conv_key(R"({"priority":-100})"), pool::pool_conv_key("{}"));
+    t.assert_equal("request_id: sole priority", pool::pool_request_id(R"({"priority":-100})"), pool::pool_request_id("{}"));
+}
+
 int main() {
     testing t(std::cout);
     t.verbose = true;
@@ -147,6 +217,7 @@ int main() {
     t.test("identity rungs: the fleet", test_fleet_models);
     t.test("identity rungs: edge cases", test_edge_cases);
     t.test("fastest-first selection", test_selection);
+    t.test("WS-28 priority strip", test_priority_strip);
 
     return t.summary();
 }

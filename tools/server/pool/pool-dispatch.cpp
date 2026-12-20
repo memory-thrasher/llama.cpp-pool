@@ -735,6 +735,14 @@ server_http_res_ptr pool_dispatch::origin_request(const std::string & tag, const
         streaming = body_json["stream"].get<bool>();
     }
 
+    // WS-28 component B: forward the top-level session priority as priority_rank,
+    // raw and un-clamped (the coordinator clamps). absent or non-integer -> 0,
+    // the schema default. distinct from the "priority" live/batch tier below.
+    json priority_rank = 0;
+    if (body_json.is_object() && body_json.contains("priority") && body_json["priority"].is_number_integer()) {
+        priority_rank = body_json["priority"];
+    }
+
     // 1. intake the metadata (catalog 4). the origin's template identity
     // (WS-17): the SHA-256 of the local member's template source - the member
     // that would have served - or null when this router has no local member for
@@ -746,6 +754,7 @@ server_http_res_ptr pool_dispatch::origin_request(const std::string & tag, const
         {"est_prompt_tokens", (uint64_t) est_prompt_tokens},
         {"est_ctx_needed", (uint64_t) est_ctx_needed},
         {"priority", "live"},
+        {"priority_rank", priority_rank},
         {"conv_key", json(pool_conv_key(raw_body))},
         {"client_hint", json(nullptr)},
         {"origin_template_hash", origin_template_hash.empty() ? json(nullptr) : json(origin_template_hash)},

@@ -34,15 +34,123 @@ uint64_t json_uint(const json & obj, const char * key, uint64_t fallback) {
     return fallback;
 }
 
+// WS-28: remove the top-level "priority" session key (an integer) from a raw
+// request body so the continuity key and request id are priority-independent:
+// the same conversation hashes identically whether or not the field is
+// present. Byte-faithful targeted removal, no re-serialize - the remaining
+// bytes are identical to what a client that never sent the field would have
+// produced. Returns the input unchanged when there is no top-level priority.
+std::string strip_priority(const std::string & raw) {
+    if (raw.find("\"priority\"") == std::string::npos) {
+        return raw;
+    }
+    const size_t n = raw.size();
+    const auto is_ws = [](char c) {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+    };
+    bool in_string = false;
+    bool escape = false;
+    int depth = 0;
+    for (size_t i = 0; i < n; i++) {
+        const char c = raw[i];
+        if (in_string) {
+            if (escape) {
+                escape = false;
+            } else if (c == '\\') {
+                escape = true;
+            } else if (c == '"') {
+                in_string = false;
+            }
+            continue;
+        }
+        if (c == '"') {
+            // the top-level priority key is "priority" followed by ':' (a
+            // string value "priority" is followed by ',' or '}')
+            if (depth == 1 && raw.compare(i, 10, "\"priority\"") == 0) {
+                size_t j = i + 10;
+                while (j < n && is_ws(raw[j])) {
+                    j++;
+                }
+                if (j < n && raw[j] == ':') {
+                    j++;
+                    while (j < n && is_ws(raw[j])) {
+                        j++;
+                    }
+                    if (j < n && raw[j] == '-') {
+                        j++;
+                    }
+                    const size_t digit_start = j;
+                    while (j < n && raw[j] >= '0' && raw[j] <= '9') {
+                        j++;
+                    }
+                    // a clean integer only: at least one digit, and the value
+                    // ends at a JSON terminator (not a fraction, exponent, or hex)
+                    bool clean = (j > digit_start);
+                    if (clean && j < n) {
+                        const char next = raw[j];
+                        clean = (next == ',' || next == '}' || next == ']' ||
+                                 next == ' ' || next == '\t' || next == '\n' || next == '\r');
+                    }
+                    if (clean) {
+                        // drop the token [i, j) plus one adjacent comma so the
+                        // object stays well-formed
+                        size_t b = i;
+                        while (b > 0 && is_ws(raw[b - 1])) {
+                            b--;
+                        }
+                        if (b > 0 && raw[b - 1] == ',') {
+                            return raw.substr(0, b - 1) + raw.substr(j);
+                        }
+                        size_t a = j;
+                        while (a < n && is_ws(raw[a])) {
+                            a++;
+                        }
+                        if (a < n && raw[a] == ',') {
+                            // skip whitespace after the comma too, so the result
+                            // matches the backward branch byte-for-byte
+                            size_t after_comma = a + 1;
+                            while (after_comma < n && is_ws(raw[after_comma])) {
+                                after_comma++;
+                            }
+                            return raw.substr(0, i) + raw.substr(after_comma);
+                        }
+                        // sole key: drop the token
+                        return raw.substr(0, i) + raw.substr(j);
+                    }
+                }
+            }
+            in_string = true;
+            continue;
+        }
+        if (c == '{' || c == '[') {
+            depth++;
+            continue;
+        }
+        if (c == '}' || c == ']') {
+            depth--;
+            continue;
+        }
+    }
+    return raw;
+}
+
 } // namespace
 
 std::string pool_conv_key(const std::string & raw_body) {
-    const size_t n = std::min(raw_body.size(), size_t(8192));
-    return hash_sha256_hex(raw_body.data(), n);
+    // WS-28: priority-independent - the session priority is stripped before
+    // hashing so a conversation's continuity key never changes when its
+    // priority changes
+    const std::string body = strip_priority(raw_body);
+    const size_t n = std::min(body.size(), size_t(8192));
+    return hash_sha256_hex(body.data(), n);
 }
 
 std::string pool_request_id(const std::string & raw_body) {
-    const std::string hex = hash_sha256_hex(raw_body.data(), raw_body.size());
+    // WS-28: priority-independent - the session priority is stripped before
+    // hashing so the same conversation maps to the same request id whether or
+    // not priority is present
+    const std::string body = strip_priority(raw_body);
+    const std::string hex = hash_sha256_hex(body.data(), body.size());
     if (hex.size() < 32) {
         return hex; // a truncated digest, should not happen
     }

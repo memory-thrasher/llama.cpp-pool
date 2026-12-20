@@ -92,12 +92,14 @@ private:
 };
 
 // D-E1: the continuity key of a conversation, SHA-256 hex (64 chars) of the
-// first 8192 bytes of the raw client payload. no parsing, no template transform
+// first 8192 bytes of the raw client payload. the WS-28 session priority is
+// stripped first so the key is priority-independent; no template transform
 std::string pool_conv_key(const std::string & raw_body);
 
 // D-G5: the intake request id, a deterministic UUID derived from the FULL raw
-// request body (SHA-256, first 16 bytes, 8-4-4-4-12 lowercase). same body ->
-// same id; different body -> different id
+// request body (SHA-256, first 16 bytes, 8-4-4-4-12 lowercase). the WS-28
+// session priority is stripped first so the id is priority-independent.
+// same body -> same id; different body -> different id
 std::string pool_request_id(const std::string & raw_body);
 
 }

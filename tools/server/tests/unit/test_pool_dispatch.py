@@ -638,6 +638,16 @@ def _wait_intake(coordinator: FakeCoordinator, timeout: float = 60.0) -> dict:
     raise AssertionError("timed out waiting for the intake on the coordinator")
 
 
+def _wait_intake_count(coordinator: FakeCoordinator, n: int, timeout: float = 60.0) -> list:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        with coordinator.lock:
+            if len(coordinator.intakes) >= n:
+                return list(coordinator.intakes)
+        time.sleep(0.1)
+    raise AssertionError(f"timed out waiting for {n} intakes")
+
+
 def _wait_body(coordinator: FakeCoordinator, job_id: str, timeout: float = 60.0) -> bytes:
     # the origin side stages the body with a PUT right after the intake; the
     # serving side pulls it with a GET, so an offer must not land before the PUT
@@ -710,6 +720,46 @@ def test_dispatch_coordinator_first_intake(tmp_path, coordinator):
             f"client status {client.get('status')}, lines {client.get('lines')[:5]}"
         )
         assert any(l.startswith("data: ") for l in client["lines"]), client["lines"][:5]
+    finally:
+        server.stop()
+
+
+def test_dispatch_priority_rank_forwarded(tmp_path, coordinator):
+    """WS-28 component B: the top-level session priority is forwarded to the
+    coordinator as priority_rank, raw and un-clamped (the coordinator clamps).
+    absent -> 0. the strip makes request_id priority-independent, so the three
+    bodies carry distinct message content (distinct request ids) to keep the
+    D-G5 dedupe from collapsing them."""
+    preset = str(tmp_path / "preset.ini")
+    _write_preset(preset, LOCAL_MODEL_ID, POOL_TEXT_MD)
+    server = _start_router(tmp_path, coordinator.url(), preset)
+    try:
+        _load_model(server, LOCAL_MODEL_ID)
+        _wait_for_entry(server, POOL_TEXT_MD)
+
+        def _send(content: str, extra: dict) -> None:
+            body = {
+                "model": POOL_TEXT_MD,
+                "stream": True,
+                "max_tokens": 8,
+                "messages": [{"role": "user", "content": content}],
+            }
+            body.update(extra)
+            try:
+                requests.post(server.make_url("/v1/chat/completions"), json=body,
+                              stream=True, timeout=10)
+            except Exception:
+                pass
+
+        # distinct content -> distinct request ids; only the priority varies
+        threading.Thread(target=_send, args=("aaa", {"priority": -50}), daemon=True).start()
+        threading.Thread(target=_send, args=("bbb", {}), daemon=True).start()
+        threading.Thread(target=_send, args=("ccc", {"priority": 9999999}), daemon=True).start()
+
+        intakes = _wait_intake_count(coordinator, 3)
+        assert all("priority_rank" in i["metadata"] for i in intakes), "an intake is missing priority_rank"
+        ranks = sorted(i["metadata"]["priority_rank"] for i in intakes)
+        assert ranks == [-50, 0, 9999999], f"priority_rank forwarding: {ranks}"
     finally:
         server.stop()
 
@@ -1572,6 +1622,8 @@ def test_batch_submit_poll_roundtrip(tmp_path, coordinator):
             meta_b = coordinator.jobs[job_ids[1]].metadata
         assert meta_a["priority"] == "batch"
         assert meta_b["priority"] == "batch"
+        assert meta_a["priority_rank"] == 0
+        assert meta_b["priority_rank"] == 0
         assert meta_a["tag"] == POOL_TEXT_MD
         # the fork re-dumps the job object compactly (insertion order) before
         # the sha-256; mirror the exact bytes here
