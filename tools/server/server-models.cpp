@@ -2759,6 +2759,12 @@ void server_models_routes::init_routes() {
                 if (models.has_model(tag)) {
                     continue;
                 }
+                // capability follows the class, not the member: an image-text
+                // class advertises image input; a text-only class never does,
+                // even when its members happen to be vision-capable (owner
+                // decision 2026-12-23). pi derives the read tool's image
+                // support from architecture.input_modalities
+                const bool image_class = tag.rfind("pool-image-", 0) == 0;
                 models_json.push_back(json {
                     {"id",            tag},
                     {"aliases",       json::array()},
@@ -2774,6 +2780,10 @@ void server_models_routes::init_routes() {
                     {"meta",          json {
                         {"n_ctx",       ad.advertised_ctx},
                         {"n_ctx_train", ad.advertised_ctx},
+                    }},
+                    {"architecture",  json {
+                        {"input_modalities",  image_class ? json::array({"text", "image"}) : json::array({"text"})},
+                        {"output_modalities", json::array({"text"})},
                     }},
                     // additive metadata for the pool, harmless to other clients
                     {"pool",          json {
