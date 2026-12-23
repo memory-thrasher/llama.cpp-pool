@@ -3773,6 +3773,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_POOL_NAME"));
     add_opt(common_arg(
+        {"--machine-name"}, "NAME",
+        "for router server, the machine name used to group routers on one host into a single fleet card and to label it (default: hostname); routers sharing a machine name render as one card",
+        [](common_params & params, const std::string & value) {
+            params.machine_name = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MACHINE_NAME"));
+    add_opt(common_arg(
         {"--pool-metrics"},
         {"--no-pool-metrics"},
         string_format("for router server, whether to report system metrics to the pool coordinator (default: %s)", params.pool_metrics ? "enabled" : "disabled"),

@@ -138,6 +138,11 @@ std::string pool_config_init(const common_params & params, pool_config & out) {
     } else {
         out.name = params.pool_name;
     }
+
+    // machine name: the bare hostname by default, --machine-name overrides it.
+    // routers that report the same machine name are grouped into one fleet card;
+    // distinct values split them back out. unlike name it carries no id suffix.
+    out.machine_name = params.machine_name.empty() ? default_name() : params.machine_name;
     if (out.name.size() > 64) {
         out.name.resize(64);
     }

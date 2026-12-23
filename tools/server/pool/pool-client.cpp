@@ -232,6 +232,7 @@ struct pool_client::state {
             {"proto", PROTO_VERSION},
             {"router_id", cfg.router_id},
             {"router_name", cfg.name},
+            {"machine_name", cfg.machine_name},
             {"software", std::string(llama_build_info())},
             {"models", snapshot()},
         };

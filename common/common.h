@@ -733,6 +733,7 @@ struct common_params {
     // pool control channel (router mode only, see tools/server/pool)
     std::string pool_server = "";       // coordinator URL, e.g. https://pool.example.com; empty = pool off
     std::string pool_name   = "";       // router display name; empty = hostname
+    std::string machine_name = "";      // machine grouping/display name; empty = hostname; --machine-name overrides
     bool pool_metrics = true;           // report system metrics to the coordinator; --no-pool-metrics opts out
 
     bool log_json = false;

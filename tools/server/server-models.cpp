@@ -1178,6 +1178,29 @@ std::vector<server_model_meta> server_models::get_all_meta() {
     return result;
 }
 
+// Resolve a llama.cpp device name ("Vulkan2") to the GPU's display name
+// ("Radeon AI PRO R9700") so the fleet card shows which physical card each
+// model occupies. Backends are loaded + enumerated once (cached); the Vulkan
+// index->name order is only stable within a boot, so it is resolved at first
+// use in this process.
+static const std::string & gpu_display_name(const std::string & device) {
+    static const std::map<std::string, std::string> names = []() {
+        std::map<std::string, std::string> m;
+        ggml_backend_load_all();
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+            if (dev == nullptr) {
+                continue;
+            }
+            m[ggml_backend_dev_name(dev)] = ggml_backend_dev_description(dev);
+        }
+        return m;
+    }();
+    static const std::string empty;
+    auto it = names.find(device);
+    return it != names.end() ? it->second : empty;
+}
+
 json server_models::pool_snapshot() {
     std::lock_guard<std::mutex> lk(mutex);
     json models = json::array();
@@ -1219,6 +1242,15 @@ json server_models::pool_snapshot() {
         // the model file size in MB: the RAM footprint (params x quant),
         // the coordinator's fastest-first default when no measured timings exist
         json vram_mb = size > 0 ? json(size / (1024 * 1024)) : json(nullptr);
+        // which physical GPU this model occupies (Vulkan display name); the
+        // preset's device is e.g. "Vulkan2", resolved via backend enumeration.
+        // empty when unresolvable (cpu, or backend not loadable)
+        std::string gpu;
+        std::string dev;
+        if (meta.preset.get_option("LLAMA_ARG_DEVICE", dev) && !dev.empty()) {
+            const size_t comma = dev.find(',');
+            gpu = gpu_display_name(comma == std::string::npos ? dev : dev.substr(0, comma));
+        }
         models.push_back({
             {"model_id",   meta.name},
             {"tags",       meta.tags},
@@ -1228,6 +1260,7 @@ json server_models::pool_snapshot() {
             {"busy_slots", std::min<uint64_t>((uint64_t) inst.req_count, (uint64_t) n_slots)},
             {"status",     meta.status == SERVER_MODEL_STATUS_SLEEPING ? "sleeping" : "loaded"},
             {"vram_mb",    vram_mb},
+            {"gpu",        gpu},
         });
     }
     return models;
